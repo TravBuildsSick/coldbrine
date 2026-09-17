@@ -1,0 +1,1895 @@
+from __future__ import annotations
+import copy
+from pathlib import Path
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QAction, QCursor, QKeySequence
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFileDialog, QFormLayout, QGroupBox,
+    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressDialog, QPushButton,
+    QDoubleSpinBox, QCheckBox, QSpinBox, QSplitter, QTreeWidget, QTreeWidgetItem, QTreeWidgetItemIterator,
+    QVBoxLayout, QWidget)
+from ..theme import (
+    ABYSS_HEX, ACID_HEX, CANVAS_HEX, HAIRLINE_HEX, ION_HEX, PANEL_HEX, PLASMA_HEX,
+    RAISED_HEX, TEXT_HEX, TEXT_MUTED_HEX,
+)
+from .animate_mode import AnimateMode
+from .edit_mode import EditMode
+from .hover_card import HoverCard
+from .mode_toggle import ModeToggle
+from .selection import Selection
+from .timeline import TimelineWidget
+from .tool_palette import ToolPalette
+from .tools import Tool
+from ..model import (
+    Limb,
+    Skeleton,
+    apply_pose,
+    capture_motion,
+    capture_pose,
+    insert_motion,
+    solve_segment,
+)
+from ..project.project import Project
+from ..project.recent import add_recent
+from ..project.serializer import load_limb, load_project, load_rig, save_limb, save_project, save_rig
+from ..viewport.canvas import RigCanvas
+
+
+class EditorWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("BoneRig")
+        self.resize(1400, 900)
+        self.project = Project(skeleton=Skeleton())
+        # Non-native so QFileDialog inherits the app's dark stylesheet instead
+        # of the OS's own (often GTK) file picker chrome.
+        self._dlg_options = QFileDialog.Option.DontUseNativeDialog
+        self.selection = Selection()
+        self.mode = EditMode()
+        self.tool = Tool.SELECT
+        self._undo_stack: list[Skeleton] = []
+        self._undo_tag: str | None = None
+        # Solve start/end marking (see _on_timeline_right_click) and the
+        # canvas/UI lock that's active while a pair is pending.
+        self._solve_pending_start: int | None = None
+        self._posing_locked = False
+        # Mount start marking (see _on_canvas_pivot_right_click) — which
+        # detached limb, if any, is waiting for a host pivot to be picked.
+        self._pending_mount_limb_id: str | None = None
+        # Every QAction that can modify the rig/canvas or leave Animate
+        # context — disabled as a group while a Solve pair is pending.
+        self._lockable_actions: list[QAction] = []
+        self._build_ui()
+        self._refresh_all()
+
+    def _section_label(self, text: str) -> QLabel:
+        label = QLabel(text)
+        label.setProperty("section", "true")
+        return label
+
+    def _build_ui(self) -> None:
+        self.setStyleSheet(f"""
+            QMainWindow, QWidget {{
+                background: {ABYSS_HEX};
+                color: {TEXT_HEX};
+            }}
+            QLabel {{
+                color: {TEXT_HEX};
+                background: transparent;
+            }}
+            QLabel[section="true"] {{
+                color: {TEXT_MUTED_HEX};
+                font-weight: 700;
+                letter-spacing: 1px;
+                padding: 6px 2px 2px 2px;
+            }}
+            QTreeWidget {{
+                background: {PANEL_HEX};
+                color: {TEXT_HEX};
+                border: 1px solid {HAIRLINE_HEX};
+                border-radius: 6px;
+                padding: 4px;
+                outline: none;
+            }}
+            QTreeWidget::item {{
+                padding: 3px 4px;
+                border-radius: 4px;
+            }}
+            QTreeWidget::item:hover {{
+                background: {RAISED_HEX};
+            }}
+            QTreeWidget::item:selected {{
+                background: {PLASMA_HEX};
+                color: {ABYSS_HEX};
+            }}
+            QGroupBox {{
+                background: {PANEL_HEX};
+                border: 1px solid {HAIRLINE_HEX};
+                border-radius: 8px;
+                margin-top: 14px;
+                padding: 10px 8px 8px 8px;
+                font-weight: 700;
+            }}
+            QGroupBox::title {{
+                subcontrol-origin: margin;
+                left: 10px;
+                top: 2px;
+                padding: 0 4px;
+                color: {ION_HEX};
+            }}
+            QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
+                background: {RAISED_HEX};
+                color: {TEXT_HEX};
+                border: 1px solid {HAIRLINE_HEX};
+                border-radius: 5px;
+                padding: 3px 6px;
+                selection-background-color: {PLASMA_HEX};
+            }}
+            QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{
+                border: 1px solid {PLASMA_HEX};
+            }}
+            QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {{
+                color: {TEXT_MUTED_HEX};
+            }}
+            QComboBox QAbstractItemView {{
+                background: {PANEL_HEX};
+                color: {TEXT_HEX};
+                selection-background-color: {PLASMA_HEX};
+                selection-color: {ABYSS_HEX};
+                border: 1px solid {HAIRLINE_HEX};
+            }}
+            QPushButton {{
+                background: {RAISED_HEX};
+                color: {TEXT_HEX};
+                border: 1px solid {HAIRLINE_HEX};
+                border-radius: 6px;
+                padding: 5px 12px;
+            }}
+            QPushButton:hover {{
+                border: 1px solid {PLASMA_HEX};
+            }}
+            QPushButton:pressed {{
+                background: {HAIRLINE_HEX};
+            }}
+            QPushButton:disabled {{
+                color: {TEXT_MUTED_HEX};
+                border: 1px solid {HAIRLINE_HEX};
+            }}
+            QPushButton:checked {{
+                background: {ACID_HEX};
+                color: {ABYSS_HEX};
+                border: 1px solid {ACID_HEX};
+                font-weight: 700;
+            }}
+            QCheckBox {{
+                color: {TEXT_HEX};
+                spacing: 6px;
+            }}
+            QCheckBox::indicator {{
+                width: 14px;
+                height: 14px;
+                border-radius: 3px;
+                border: 1px solid {HAIRLINE_HEX};
+                background: {RAISED_HEX};
+            }}
+            QCheckBox::indicator:checked {{
+                background: {PLASMA_HEX};
+                border: 1px solid {PLASMA_HEX};
+            }}
+            QSplitter::handle {{
+                background: {HAIRLINE_HEX};
+            }}
+            QStatusBar {{
+                background: {PANEL_HEX};
+                color: {TEXT_MUTED_HEX};
+                border-top: 1px solid {HAIRLINE_HEX};
+            }}
+            QScrollBar:vertical, QScrollBar:horizontal {{
+                background: {PANEL_HEX};
+                border: none;
+                margin: 0;
+            }}
+            QScrollBar::handle {{
+                background: {HAIRLINE_HEX};
+                border-radius: 4px;
+            }}
+            QScrollBar::handle:hover {{
+                background: {RAISED_HEX};
+            }}
+            QScrollBar::add-line, QScrollBar::sub-line {{
+                width: 0; height: 0; border: none; background: none;
+            }}
+            QMenu {{
+                background: {PANEL_HEX};
+                color: {TEXT_HEX};
+                border: 1px solid {HAIRLINE_HEX};
+            }}
+            QMenu::item:selected {{
+                background: {PLASMA_HEX};
+                color: {ABYSS_HEX};
+            }}
+            QToolTip {{
+                background: {RAISED_HEX};
+                color: {TEXT_HEX};
+                border: 1px solid {HAIRLINE_HEX};
+            }}
+        """)
+        root = QWidget()
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(6, 6, 6, 6)
+        self.setCentralWidget(root)
+
+        menubar = self.menuBar()
+        file_menu = menubar.addMenu("File")
+        self._add_action(file_menu, "New", self.new_project)
+        self._add_action(file_menu, "Open…", self.open_project).setShortcut(QKeySequence.Open)
+        self._add_action(file_menu, "Save", self.save_project).setShortcut(QKeySequence.Save)
+        file_menu.addSeparator()
+        self._add_action(file_menu, "Import PNG…", self.import_image)
+        file_menu.addSeparator()
+        self._add_action(file_menu, "Save Rig…", self.save_rig_dialog)
+        self._add_action(file_menu, "Import Rig…", self.import_rig_dialog)
+        self._add_action(file_menu, "Save Limb…", self.save_limb_dialog)
+        self._add_action(file_menu, "Import Limb…", self.import_limb_dialog)
+        file_menu.addSeparator()
+        self._add_action(file_menu, "Export WebP…", self.export_webp_dialog)
+        self._add_action(file_menu, "Export MP4…", self.export_mp4_dialog)
+
+        edit_menu = menubar.addMenu("Edit")
+        self.undo_action = self._add_action(edit_menu, "Undo", self.undo)
+        self.undo_action.setShortcut(QKeySequence.Undo)
+        self.duplicate_action = self._add_action(edit_menu, "Duplicate", self.duplicate_selected)
+        self.duplicate_action.setShortcut("Ctrl+D")
+        # Delete keeps its shortcut live at window scope — the button that
+        # triggers it moved into the selection-context Actions box.
+        self.delete_action = QAction("Delete", self)
+        self.delete_action.setShortcut(QKeySequence.Delete)
+        self.delete_action.triggered.connect(self.delete_selected)
+        self.addAction(self.delete_action)
+        self._lockable_actions.append(self.delete_action)
+
+        select_menu = menubar.addMenu("Select")
+        self._add_action(select_menu, "Select All Bones", self.select_all_bones)
+        self._add_action(select_menu, "Select None", self.select_none)
+        self._add_action(select_menu, "Invert Selection", self.invert_selection)
+
+        view_menu = menubar.addMenu("View")
+        self.layers_view_action = self._add_action(view_menu, "Layers Panel", self._toggle_layers_panel)
+        self.layers_view_action.setCheckable(True)
+        self.layers_view_action.setChecked(True)
+
+        self.mode_toggle = ModeToggle()
+        self.mode_toggle.toggled.connect(
+            lambda name: self.set_mode(EditMode() if name == "Edit" else AnimateMode())
+        )
+        menubar.setCornerWidget(self.mode_toggle)
+
+        splitter = QSplitter(Qt.Horizontal)
+        layout.addWidget(splitter, 1)
+
+        self.layers_panel = QWidget()
+        left_layout = QVBoxLayout(self.layers_panel)
+        left_layout.addWidget(self._section_label("LAYERS"))
+        self.tree = QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.tree.itemSelectionChanged.connect(self._tree_selected)
+        left_layout.addWidget(self.tree, 1)
+        splitter.addWidget(self.layers_panel)
+
+        self.canvas = RigCanvas(self)
+        self.canvas.pivot_right_clicked.connect(self._on_canvas_pivot_right_click)
+        self.canvas.hovered_changed.connect(self._on_canvas_hovered)
+        splitter.addWidget(self.canvas)
+
+        self.tool_palette = ToolPalette(self.canvas)
+        self.tool_palette.tool_chosen.connect(self.set_tool)
+        self.tool_palette.set_active(self.tool)
+        self.tool_palette.reposition()
+
+        self.hover_card = HoverCard(self.canvas)
+
+        right = QWidget()
+        # Fixed width: the inspector's QFormLayout rows show/hide per
+        # selection, and letting the splitter follow that natural-width
+        # change was what made the canvas pane resize (and its view jump)
+        # every time something got selected.
+        right.setMinimumWidth(360)
+        right.setMaximumWidth(360)
+        right_layout = QVBoxLayout(right)
+        right_layout.addWidget(self._section_label("INSPECTOR"))
+        self.inspector = QGroupBox("Nothing selected")
+        form = QFormLayout(self.inspector)
+        self._form = form
+        self.name_edit = QLineEdit()
+        self.rot_spin = self._spin(-360, 360, 1)
+        self.length_spin = self._spin(1, 10000, 1)
+        self.lock_check = QCheckBox("")
+        self.lock_check.setToolTip("Lock length — drag stays rigid, pivots on its joints")
+        self.anchor_check = QCheckBox("")
+        self.anchor_check.setToolTip("Anchor — ignores pulls from other bones")
+        self.group_label = QLabel("")
+        self.group_lock_check = QCheckBox("Fuse group")
+        self.group_lock_check.setToolTip("Fuse group — its bones move as one, like a single locked bone")
+        self.group_lock_check.toggled.connect(self._apply_group_lock)
+        self.px_spin = self._spin(-100000, 100000, 1)
+        self.py_spin = self._spin(-100000, 100000, 1)
+        self.elasticity_spin = self._spin(0.0, 1.0, 0.05)
+        self.pin_label = QLabel("free")
+        self.slide_spin = self._spin(0.0, 1.0, 0.02)
+        self.slide_spin.valueChanged.connect(self._apply_slide)
+        self.spawn_child_btn = QPushButton("Spawn child bone")
+        self.spawn_child_btn.clicked.connect(self.spawn_child_bone)
+        self.merge_combo = QComboBox()
+        self.merge_btn = QPushButton("Merge into selected")
+        self.merge_btn.clicked.connect(self.merge_pivot)
+        self.scale_x_spin = self._spin(0.05, 20.0, 0.1)
+        self.scale_y_spin = self._spin(0.05, 20.0, 0.1)
+        self.scale_x_spin.valueChanged.connect(self._apply_image_scale)
+        self.scale_y_spin.valueChanged.connect(self._apply_image_scale)
+        self.image_rot_spin = self._spin(-360, 360, 1)
+        self.image_rot_spin.valueChanged.connect(self._apply_image_rotation)
+        self.flip_h_btn = QPushButton("Flip H")
+        self.flip_h_btn.clicked.connect(lambda: self.flip_image("h"))
+        self.flip_v_btn = QPushButton("Flip V")
+        self.flip_v_btn.clicked.connect(lambda: self.flip_image("v"))
+        self.flip_row = QWidget()
+        flip_layout = QHBoxLayout(self.flip_row)
+        flip_layout.setContentsMargins(0, 0, 0, 0)
+        flip_layout.addWidget(self.flip_h_btn)
+        flip_layout.addWidget(self.flip_v_btn)
+        self.attach_count_combo = QComboBox()
+        for n in range(2, 7):
+            self.attach_count_combo.addItem(str(n), n)
+        self.attach_count_combo.currentIndexChanged.connect(self._rebuild_attach_point_rows)
+        self.attach_points_widget = QWidget()
+        self.attach_points_layout = QVBoxLayout(self.attach_points_widget)
+        self.attach_points_layout.setContentsMargins(0, 0, 0, 0)
+        self._attach_point_combos: list[QComboBox] = []
+        self._attach_preselect: list[str] = []
+        self.attach_btn = QPushButton("Attach")
+        self.attach_btn.clicked.connect(self.attach_image_to_points)
+        self.attached_points_widget = QWidget()
+        self.attached_points_layout = QVBoxLayout(self.attached_points_widget)
+        self.attached_points_layout.setContentsMargins(0, 0, 0, 0)
+        self.detach_btn = QPushButton("Detach from pivots")
+        self.detach_btn.clicked.connect(self.detach_image)
+        self.raise_btn = QPushButton("Bring forward")
+        self.raise_btn.clicked.connect(lambda: self._restack_image(1))
+        self.lower_btn = QPushButton("Send back")
+        self.lower_btn.clicked.connect(lambda: self._restack_image(-1))
+        # Limb/Motion — only shown for a bone belonging to a mounted Limb.
+        self.limb_label = QLabel("")
+        self.motion_combo = QComboBox()
+        self.insert_motion_btn = QPushButton("Insert at current frame")
+        self.insert_motion_btn.clicked.connect(self._insert_motion_dialog)
+        self.capture_motion_btn = QPushButton("Capture Motion…")
+        self.capture_motion_btn.clicked.connect(self._capture_motion_dialog)
+        self._bone_rows = (self.name_edit, self.length_spin, self.lock_check, self.anchor_check, self.rot_spin)
+        self._group_rows = (self.group_label, self.group_lock_check)
+        self._limb_rows = (self.limb_label, self.motion_combo, self.insert_motion_btn, self.capture_motion_btn)
+        self._pivot_rows = (self.px_spin, self.py_spin, self.elasticity_spin, self.pin_label, self.slide_spin,
+                            self.spawn_child_btn, self.merge_combo, self.merge_btn)
+        self._image_rows = (self.image_rot_spin, self.scale_x_spin, self.scale_y_spin, self.flip_row,
+                            self.attach_count_combo, self.attach_points_widget, self.attach_btn,
+                            self.attached_points_widget, self.detach_btn, self.raise_btn, self.lower_btn)
+        self._free_image_rows = (self.image_rot_spin, self.scale_x_spin, self.scale_y_spin, self.flip_row)
+        form.addRow("Name", self.name_edit)
+        form.addRow("Length", self.length_spin)
+        form.addRow("Rigid", self.lock_check)
+        form.addRow("Anchor", self.anchor_check)
+        form.addRow("Folder", self.group_label)
+        form.addRow(self.group_lock_check)
+        form.addRow("Limb", self.limb_label)
+        form.addRow("Motion", self.motion_combo)
+        form.addRow(self.insert_motion_btn)
+        form.addRow(self.capture_motion_btn)
+        form.addRow("Rotation", self.rot_spin)
+        form.addRow("X", self.px_spin)
+        form.addRow("Y", self.py_spin)
+        form.addRow("Joint give", self.elasticity_spin)
+        form.addRow("Pinned", self.pin_label)
+        form.addRow("Slide on bone", self.slide_spin)
+        form.addRow(self.spawn_child_btn)
+        form.addRow("Combine with", self.merge_combo)
+        form.addRow(self.merge_btn)
+        form.addRow("Rotation", self.image_rot_spin)
+        form.addRow("Scale X", self.scale_x_spin)
+        form.addRow("Scale Y", self.scale_y_spin)
+        form.addRow(self.flip_row)
+        form.addRow("Attachment points", self.attach_count_combo)
+        form.addRow(self.attach_points_widget)
+        form.addRow(self.attach_btn)
+        form.addRow("Attached to", self.attached_points_widget)
+        form.addRow(self.detach_btn)
+        form.addRow(self.raise_btn)
+        form.addRow(self.lower_btn)
+        apply_btn = QPushButton("Apply")
+        apply_btn.clicked.connect(self.apply_inspector)
+        form.addRow(apply_btn)
+        right_layout.addWidget(self.inspector)
+
+        # Context actions — only meaningful once a bone or pivot is selected;
+        # visibility is driven from _sync_selection_ui, the single place
+        # that already knows what's selected.
+        self.actions_box = QGroupBox("Actions")
+        actions_layout = QVBoxLayout(self.actions_box)
+        self.action_delete_btn = QPushButton("Delete")
+        self.action_delete_btn.clicked.connect(self.delete_selected)
+        self.action_flip_h_btn = QPushButton("Flip H")
+        self.action_flip_h_btn.clicked.connect(lambda: self.flip_selected("h"))
+        self.action_flip_v_btn = QPushButton("Flip V")
+        self.action_flip_v_btn.clicked.connect(lambda: self.flip_selected("v"))
+        flip_row = QHBoxLayout()
+        flip_row.addWidget(self.action_flip_h_btn)
+        flip_row.addWidget(self.action_flip_v_btn)
+        self.action_group_btn = QPushButton("Group")
+        self.action_group_btn.clicked.connect(self.group_selected)
+        self.action_ungroup_btn = QPushButton("Ungroup")
+        self.action_ungroup_btn.clicked.connect(self.ungroup_selected)
+        group_row = QHBoxLayout()
+        group_row.addWidget(self.action_group_btn)
+        group_row.addWidget(self.action_ungroup_btn)
+        self.action_save_limb_btn = QPushButton("Save Limb…")
+        self.action_save_limb_btn.clicked.connect(self.save_limb_dialog)
+        actions_layout.addWidget(self.action_delete_btn)
+        actions_layout.addLayout(flip_row)
+        actions_layout.addLayout(group_row)
+        actions_layout.addWidget(self.action_save_limb_btn)
+        right_layout.addWidget(self.actions_box)
+        self.actions_box.setVisible(False)
+
+        right_layout.addStretch()
+        splitter.addWidget(right)
+        splitter.setSizes([240, 900, 280])
+
+        self.statusBar().showMessage("Edit mode · Select tool")
+
+        self.timeline = TimelineWidget()
+        self.timeline.setVisible(False)
+        self.timeline.frame_changed.connect(self._on_timeline_frame)
+        self.timeline.frame_right_clicked.connect(self._on_timeline_right_click)
+        self.timeline.cancel_posing_requested.connect(self._cancel_posing)
+        self.timeline.mark_requested.connect(self._mark_pose)
+        self.timeline.clear_requested.connect(self._clear_pose)
+        self.timeline.play_toggled.connect(self._play_toggled)
+        self.timeline.frame_count_changed.connect(self._set_frame_count)
+        self.timeline.frames_clear_requested.connect(self._clear_frame_range)
+        self.timeline.frames_remove_requested.connect(self._remove_frame_range)
+        self.timeline.onion_skin_toggled.connect(self._onion_skin_toggled)
+        self.timeline.onion_range_changed.connect(self._onion_range_changed)
+        layout.addWidget(self.timeline)
+        self._anim_frame = 0
+        self._play_timer = None
+
+
+        self.name_edit.editingFinished.connect(self.apply_inspector)
+        self.rot_spin.valueChanged.connect(self._inspector_changed)
+        self.length_spin.valueChanged.connect(self._inspector_changed)
+        self.lock_check.toggled.connect(self._inspector_changed)
+        self.anchor_check.toggled.connect(self._inspector_changed)
+        self.px_spin.valueChanged.connect(self._apply_pivot_inspector)
+        self.py_spin.valueChanged.connect(self._apply_pivot_inspector)
+        self.elasticity_spin.valueChanged.connect(self._apply_pivot_inspector)
+
+        save = QAction(self)
+        save.setShortcut("Ctrl+S")
+        save.triggered.connect(self.save_project)
+        self.addAction(save)
+        open_action = QAction(self)
+        open_action.setShortcut("Ctrl+O")
+        open_action.triggered.connect(self.open_project)
+        self.addAction(open_action)
+        spawn_child = QAction(self)
+        spawn_child.setShortcut("Shift+S")
+        spawn_child.triggered.connect(self.spawn_child_bone)
+        self.addAction(spawn_child)
+        # These bypass the toolbar, so they need to be locked explicitly too.
+        self._lockable_actions.extend([save, open_action, spawn_child])
+
+    def _add_action(self, menu: QMenu, text: str, callback) -> QAction:
+        action = QAction(text, self)
+        action.triggered.connect(callback)
+        menu.addAction(action)
+        self._lockable_actions.append(action)
+        return action
+
+    @staticmethod
+    def _spin(lo: float, hi: float, step: float) -> QDoubleSpinBox:
+        s = QDoubleSpinBox()
+        s.setRange(lo, hi)
+        s.setSingleStep(step)
+        s.setDecimals(2)
+        return s
+
+    def set_mode(self, mode) -> None:
+        leaving_animate = self.mode.name == "Animate" and mode.name != "Animate"
+        entering_animate = mode.name == "Animate" and self.mode.name != "Animate"
+        if leaving_animate:
+            self._stop_playback()
+            if self._solve_pending_start is not None:
+                self._cancel_posing()
+            # Leave skeleton at the current frame's pose so Edit continues from it.
+        if self._pending_mount_limb_id is not None:
+            self._cancel_mount()
+        self.mode = mode
+        self.canvas.mode = mode
+        self.timeline.setVisible(mode.name == "Animate")
+        self.mode_toggle.set_active(mode.name)
+        if entering_animate:
+            self._enter_animate()
+        self.canvas.rebuild()
+        self.canvas.update()
+        self.tool_palette.set_enabled_tools(
+            {t for t in (Tool.SELECT, Tool.BONE, Tool.PIN) if mode.can_use(t)}
+        )
+        if not mode.can_use(self.tool):
+            self.set_tool(Tool.SELECT)
+        self.statusBar().showMessage(f"{mode.name} mode · {self.tool.value.title()} tool")
+
+    def set_tool(self, tool: Tool) -> None:
+        if not self.mode.can_use(tool):
+            self.statusBar().showMessage("Only the Select tool is available in Animate mode.")
+            return
+        self.tool = tool
+        self.canvas.tool = tool
+        self.canvas.reset_interaction()
+        self.tool_palette.set_active(tool)
+        self.statusBar().showMessage(f"{self.mode.name} mode · {tool.value.title()} tool")
+
+    def push_undo(self, coalesce: str | None = None) -> None:
+        if coalesce is not None and coalesce == getattr(self, "_undo_tag", None) and self._undo_stack:
+            return
+        self._undo_tag = coalesce
+        self._undo_stack.append(copy.deepcopy(self.project.skeleton))
+        del self._undo_stack[:-50]
+        self._update_undo_action()
+
+    def _update_undo_action(self) -> None:
+        self.undo_action.setEnabled(bool(self._undo_stack))
+
+    def undo(self) -> None:
+        if not self._undo_stack:
+            return
+        self.project.skeleton = self._undo_stack.pop()
+        self.selection.clear()
+        self._refresh_all()
+        self._update_undo_action()
+        self.statusBar().showMessage("Undo")
+
+    def delete_selected(self) -> None:
+        if not self.mode.allows_structure_changes:
+            return
+        skeleton = self.project.skeleton
+        if self.selection.image_id in skeleton.images:
+            self.push_undo()
+            skeleton.remove_image(self.selection.image_id)
+            self.selection.clear()
+            self._refresh_all()
+            self.statusBar().showMessage("Deleted image")
+            return
+        bone_ids = set(self.selection.bone_ids)
+        pivot_ids = set(self.selection.pivot_ids)
+        if not bone_ids and pivot_ids:
+            bone_ids = {b.id for pid in pivot_ids for b in skeleton.bones_for_pivot(pid)}
+        free_pivots = {pid for pid in pivot_ids if pid in skeleton.pivots and not skeleton.bones_for_pivot(pid)}
+        if not bone_ids and not free_pivots:
+            return
+        self.push_undo()
+        for bone_id in bone_ids:
+            skeleton.remove_bone(bone_id)
+        for pid in free_pivots:
+            skeleton.remove_pivot(pid)
+        self.selection.clear()
+        self._refresh_all()
+        self.statusBar().showMessage("Deleted")
+
+    def new_project(self) -> None:
+        self.project = Project(skeleton=Skeleton())
+        self.selection.clear()
+        self._undo_stack.clear()
+        self._update_undo_action()
+        self._refresh_all()
+
+    def open_project(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open BoneRig Project", "", "BoneRig JSON (*.json)", options=self._dlg_options
+        )
+        if path:
+            self.load_path(path)
+
+    def load_path(self, path) -> None:
+        self.project = load_project(Path(path))
+        self.selection.clear()
+        self._undo_stack.clear()
+        self._update_undo_action()
+        add_recent(str(Path(path)))
+        self._refresh_all()
+        self.statusBar().showMessage(f"Opened {Path(path).name}")
+
+    def save_project(self) -> None:
+        path = self.project.path
+        if not path:
+            selected, _ = QFileDialog.getSaveFileName(
+                self, "Save BoneRig Project", "character.json", "BoneRig JSON (*.json)", options=self._dlg_options
+            )
+            if not selected:
+                return
+            path = Path(selected)
+        self.project.path = path
+        save_project(self.project, path)
+        add_recent(str(path))
+        self.statusBar().showMessage(f"Saved {path}")
+
+    def duplicate_selected(self) -> None:
+        if not self.mode.allows_structure_changes:
+            return
+        skeleton = self.project.skeleton
+        bone_ids = list(self.selection.bone_ids)
+        free_pivots = [pid for pid in self.selection.pivot_ids
+                       if pid in skeleton.pivots and not skeleton.bones_for_pivot(pid)]
+        image_ids = [self.selection.image_id] if self.selection.image_id in skeleton.images else []
+        if not bone_ids and not free_pivots and not image_ids:
+            return
+        self.push_undo()
+        new_ids = skeleton.duplicate(bone_ids, free_pivots, image_ids)
+        if not new_ids and not image_ids and not free_pivots:
+            self._undo_stack.pop()
+            self._update_undo_action()
+            return
+        self.canvas.rebuild()
+        self._refresh_tree()
+        if new_ids:
+            self.select_bones(new_ids, new_ids[-1])
+        else:
+            self._refresh_all()
+        self.statusBar().showMessage("Duplicated selection")
+
+    def flip_selected(self, axis: str) -> None:
+        if not self.mode.allows_structure_changes:
+            return
+        skeleton = self.project.skeleton
+        bone_ids = list(self.selection.bone_ids)
+        free_pivots = [pid for pid in self.selection.pivot_ids
+                       if pid in skeleton.pivots and not skeleton.bones_for_pivot(pid)]
+        if not bone_ids and not free_pivots:
+            self.statusBar().showMessage("Select bones or pivots to flip")
+            return
+        self.push_undo()
+        if not skeleton.flip(bone_ids, free_pivots, axis):
+            self._undo_stack.pop()
+            self._update_undo_action()
+            return
+        self.canvas.rebuild()
+        self._sync_selection_ui()
+        self.statusBar().showMessage(f"Flipped {'horizontally' if axis == 'h' else 'vertically'}")
+
+    def group_selected(self) -> None:
+        if not self.mode.allows_structure_changes or not self.selection.bone_ids:
+            return
+        self.push_undo()
+        name = f"Group {len(self.project.skeleton.groups) + 1}"
+        group = self.project.skeleton.create_group(name, self.selection.bone_ids)
+        self._refresh_tree()
+        self._sync_tree_selection()
+        self._sync_selection_ui()
+        self.statusBar().showMessage(f"Grouped into {group.name}")
+
+    def ungroup_selected(self) -> None:
+        if not self.mode.allows_structure_changes or not self.selection.bone_ids:
+            return
+        skeleton = self.project.skeleton
+        touched = {g.id for bid in self.selection.bone_ids if (g := skeleton.group_for_bone(bid))}
+        if not touched:
+            return
+        self.push_undo()
+        for bid in self.selection.bone_ids:
+            skeleton.remove_from_group(bid)
+        for gid in touched:
+            group = skeleton.groups.get(gid)
+            if group and not group.bone_ids:
+                skeleton.remove_group(gid)
+        self._refresh_tree()
+        self._sync_tree_selection()
+        self._sync_selection_ui()
+        self.statusBar().showMessage("Ungrouped")
+
+    def save_rig_dialog(self) -> None:
+        bone_ids = list(self.selection.bone_ids)
+        if not bone_ids:
+            self.statusBar().showMessage("Select one or more bones to save as a rig")
+            return
+        selected, _ = QFileDialog.getSaveFileName(
+            self, "Save Rig", "rig.json", "BoneRig Rig (*.json)", options=self._dlg_options
+        )
+        if not selected:
+            return
+        _, _, images = self.project.skeleton.extract(bone_ids)
+        include = False
+        if images:
+            include = QMessageBox.question(
+                self, "Save Rig", "Bundle the attached images alongside the rig file?"
+            ) == QMessageBox.Yes
+        missing = save_rig(self.project.skeleton, Path(selected), bone_ids, include)
+        msg = f"Saved rig to {Path(selected).name}"
+        if missing:
+            msg += f" — could not copy: {', '.join(missing)}"
+        self.statusBar().showMessage(msg)
+
+    def import_rig_dialog(self) -> None:
+        if not self.mode.allows_structure_changes:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import Rig", "", "BoneRig Rig (*.json)", options=self._dlg_options
+        )
+        if not path:
+            return
+        pivots, bones, images = load_rig(Path(path))
+        if not bones:
+            self.statusBar().showMessage("That file has no bones to import")
+            return
+        self.push_undo()
+        new_ids = self.project.skeleton.graft(pivots, bones, images, offset=(24.0, 24.0))
+        self.canvas.rebuild()
+        self._refresh_tree()
+        self.select_bones(new_ids, new_ids[-1])
+        self.statusBar().showMessage(f"Imported {len(new_ids)} bone(s) from {Path(path).name}")
+
+    def save_limb_dialog(self) -> None:
+        bone_ids = list(self.selection.bone_ids)
+        if not bone_ids:
+            self.statusBar().showMessage("Select the bones that make up the limb, then Save Limb")
+            return
+        sk = self.project.skeleton
+
+        # Candidate mount pivots: touched by exactly one of the selected
+        # bones — i.e. the limb's own outer boundary, where it would
+        # attach to whatever's outside the selection. A pivot touched by
+        # two selected bones is an internal joint, not a valid mount.
+        seen_pivots = list(dict.fromkeys(
+            pid
+            for bid in bone_ids if bid in sk.bones
+            for pid in (sk.bones[bid].start_pivot_id, sk.bones[bid].end_pivot_id)
+        ))
+        candidates = []
+        for pid in seen_pivots:
+            touching = [b for b in sk.bones_for_pivot(pid) if b.id in bone_ids]
+            if len(touching) == 1:
+                candidates.append((pid, touching[0]))
+        if not candidates:
+            self.statusBar().showMessage(
+                "No valid mount point — the selection has no single-bone boundary pivot"
+            )
+            return
+
+        labels = [f"Pivot near {b.name} ({'start' if b.start_pivot_id == pid else 'end'})"
+                  for pid, b in candidates]
+        label, ok = QInputDialog.getItem(
+            self, "Save Limb", "Mount pivot — where this limb will attach to a rig later:",
+            labels, editable=False,
+        )
+        if not ok:
+            return
+        mount_pivot_id, mount_bone = candidates[labels.index(label)]
+        first_joint_pivot_id = (
+            mount_bone.end_pivot_id if mount_bone.start_pivot_id == mount_pivot_id
+            else mount_bone.start_pivot_id
+        )
+
+        name, ok = QInputDialog.getText(self, "Save Limb", "Limb name:", text="Limb")
+        if not ok or not name.strip():
+            return
+        selected, _ = QFileDialog.getSaveFileName(
+            self, "Save Limb", "limb.json", "BoneRig Limb (*.json)", options=self._dlg_options
+        )
+        if not selected:
+            return
+
+        pivots, _bones, images = sk.extract(bone_ids, pivot_ids=[mount_pivot_id])
+        limb = Limb(
+            name=name.strip(),
+            mount_pivot_id=mount_pivot_id,
+            first_joint_pivot_id=first_joint_pivot_id,
+            bone_ids=list(bone_ids),
+            # Order here must match extract()'s pivot order — see save_limb's
+            # docstring on why Motions are positional, not id-keyed.
+            pivot_ids=[p.id for p in pivots if p.id != mount_pivot_id],
+            mounted=True,  # already structurally part of this rig
+        )
+        sk.limbs[limb.id] = limb
+
+        include = False
+        if images:
+            include = QMessageBox.question(
+                self, "Save Limb", "Bundle the attached images alongside the limb file?"
+            ) == QMessageBox.Yes
+        missing = save_limb(sk, Path(selected), limb, include)
+        msg = f"Saved limb '{limb.name}' to {Path(selected).name}"
+        if missing:
+            msg += f" — could not copy: {', '.join(missing)}"
+        self.statusBar().showMessage(msg)
+
+    def import_limb_dialog(self) -> None:
+        if not self.mode.allows_structure_changes:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import Limb", "", "BoneRig Limb (*.json)", options=self._dlg_options
+        )
+        if not path:
+            return
+        name, mount_id, joint_id, pivots, bones, images, motions = load_limb(Path(path))
+        if not bones or mount_id is None or joint_id is None:
+            self.statusBar().showMessage("That file has no usable limb data")
+            return
+        self.push_undo()
+        sk = self.project.skeleton
+        new_bone_ids, pid_map, _bid_map = sk.graft_with_map(pivots, bones, images, offset=(24.0, 24.0))
+        if mount_id not in pid_map or joint_id not in pid_map:
+            self.statusBar().showMessage("Limb file is missing its mount/first-joint pivot")
+            return
+        limb = Limb(
+            name=name,
+            mount_pivot_id=pid_map[mount_id],
+            first_joint_pivot_id=pid_map[joint_id],
+            bone_ids=new_bone_ids,
+            # Same order-preservation requirement as save_limb_dialog — see
+            # save_limb's docstring.
+            pivot_ids=[pid_map[p.id] for p in pivots if p.id != mount_id],
+            mounted=False,
+        )
+        # Motions are positional (matched to pivot_ids order), not id-keyed,
+        # so they carry over unchanged — nothing to remap.
+        limb.motions = motions
+        sk.limbs[limb.id] = limb
+        self.canvas.rebuild()
+        self._refresh_tree()
+        self.select_bones(new_bone_ids, new_bone_ids[-1])
+        self.statusBar().showMessage(
+            f"Imported limb '{name}' — position it, then right-click its mount pivot to attach it"
+        )
+
+    # -- Mount: fuse a detached limb's mount pivot onto a host pivot -------
+    #
+    # Same two-click, explicit-marking pattern as Solve's start/end frame
+    # marking (_on_timeline_right_click) — right-click the limb's own mount
+    # pivot to start, right-click the target host pivot to finish. No
+    # auto-detection of "nearest" anything, for the same reason Solve
+    # doesn't guess: explicit is unambiguous, guessing isn't.
+
+    def _on_canvas_hovered(self, hit) -> None:
+        if hit is None:
+            self.hover_card.hide()
+            return
+        kind, object_id = hit
+        skeleton = self.project.skeleton
+        lines: list[str] = []
+        if kind == "bone":
+            bone = skeleton.bones.get(object_id)
+            if bone is None:
+                self.hover_card.hide()
+                return
+            title = f"Bone · {bone.name}"
+            if bone.parent_id and bone.parent_id in skeleton.bones:
+                lines.append(f"Parent: {skeleton.bones[bone.parent_id].name}")
+            children = [c.name for c in skeleton.children_of(bone.id)]
+            if children:
+                lines.append(f"Children: {', '.join(children)}")
+            limb = skeleton.limb_for_bone(bone.id)
+            if limb:
+                lines.append(f"Limb: {limb.name}")
+        elif kind == "pivot":
+            pivot = skeleton.pivots.get(object_id)
+            if pivot is None:
+                self.hover_card.hide()
+                return
+            title = "Pivot"
+            touching = [b.name for b in skeleton.bones_for_pivot(pivot.id)]
+            if touching:
+                lines.append(f"Joins: {', '.join(touching)}")
+            if pivot.pinned_to:
+                lines.append("Pinned to another pivot")
+        elif kind == "image":
+            image = skeleton.images.get(object_id)
+            if image is None:
+                self.hover_card.hide()
+                return
+            title = f"Image · {image.name}"
+            lines.append("Attached" if image.bound else "Free-floating")
+            if image.bound and image.pivot_ids:
+                names = []
+                for pid in image.pivot_ids:
+                    touching = skeleton.bones_for_pivot(pid)
+                    names.append(touching[0].name if touching else pid[:8])
+                lines.append(f"Attached to: {', '.join(names)}")
+        else:
+            self.hover_card.hide()
+            return
+        self.hover_card.show_for(QCursor.pos(), title, lines)
+
+    def _on_canvas_pivot_right_click(self, pivot_id: str, global_pos) -> None:
+        if self.mode.name != "Edit":
+            return
+        sk = self.project.skeleton
+        menu = QMenu(self)
+        if self._pending_mount_limb_id is None:
+            limb = sk.limb_for_pivot(pivot_id)
+            if limb is not None and not limb.mounted and limb.mount_pivot_id == pivot_id:
+                act = menu.addAction(f"Mount limb '{limb.name}' from here")
+                act.triggered.connect(lambda: self._mark_mount_start(limb.id))
+            else:
+                return  # nothing mount-related to offer on this pivot
+        else:
+            limb = sk.limbs.get(self._pending_mount_limb_id)
+            if limb is None:
+                self._pending_mount_limb_id = None
+                return
+            if pivot_id == limb.mount_pivot_id:
+                act = menu.addAction(f"Cancel mounting '{limb.name}'")
+                act.triggered.connect(self._cancel_mount)
+            elif pivot_id in limb.pivot_ids:
+                act = menu.addAction("Can't mount a limb onto its own pivot")
+                act.setEnabled(False)
+                menu.addSeparator()
+                cancel_act = menu.addAction("Cancel mount")
+                cancel_act.triggered.connect(self._cancel_mount)
+            else:
+                act = menu.addAction(f"Mount limb '{limb.name}' here")
+                act.triggered.connect(lambda: self._do_mount(limb.id, pivot_id))
+                menu.addSeparator()
+                cancel_act = menu.addAction("Cancel mount")
+                cancel_act.triggered.connect(self._cancel_mount)
+        menu.exec(global_pos)
+
+    def _mark_mount_start(self, limb_id: str) -> None:
+        self._pending_mount_limb_id = limb_id
+        limb = self.project.skeleton.limbs.get(limb_id)
+        name = limb.name if limb else "limb"
+        self.statusBar().showMessage(
+            f"Mount start: '{name}' — right-click a host pivot to attach it, or Cancel."
+        )
+
+    def _do_mount(self, limb_id: str, host_pivot_id: str) -> None:
+        self._pending_mount_limb_id = None
+        sk = self.project.skeleton
+        limb = sk.limbs.get(limb_id)
+        if limb is None:
+            return
+        self.push_undo()
+        if sk.mount_limb(limb, host_pivot_id):
+            self.canvas.rebuild()
+            self._refresh_tree()
+            self.statusBar().showMessage(f"Mounted '{limb.name}'")
+        else:
+            self.statusBar().showMessage(f"Couldn't mount '{limb.name}' there")
+
+    def _cancel_mount(self) -> None:
+        self._pending_mount_limb_id = None
+        self.statusBar().showMessage("Mount canceled.")
+
+    # -- Motion: capture from existing frames, insert onto the timeline ----
+
+    def _capture_motion_dialog(self) -> None:
+        if self.mode.name != "Animate":
+            return
+        sk = self.project.skeleton
+        limb = sk.limb_for_bone(self.selection.bone_id) if self.selection.bone_id else None
+        if limb is None or not limb.mounted:
+            return
+        anim = self.project.animation
+        set_frames = anim.set_frames()
+        if not set_frames:
+            self.statusBar().showMessage("No Set frames to capture a Motion from")
+            return
+        start, ok = QInputDialog.getInt(
+            self, "Capture Motion", "Start frame:",
+            value=set_frames[0], minValue=0, maxValue=anim.frame_count - 1,
+        )
+        if not ok:
+            return
+        end, ok = QInputDialog.getInt(
+            self, "Capture Motion", "End frame:",
+            value=set_frames[-1], minValue=start, maxValue=anim.frame_count - 1,
+        )
+        if not ok:
+            return
+        name, ok = QInputDialog.getText(self, "Capture Motion", "Motion name:", text="Motion")
+        if not ok or not name.strip():
+            return
+        motion = capture_motion(sk, anim, limb, name.strip(), start, end)
+        # capture_motion scrubs the skeleton through [start, end] to record
+        # each frame's local offsets — leave it showing the current frame
+        # again rather than wherever that scrub landed.
+        self._apply_anim_frame(self._anim_frame)
+        self.canvas.rebuild()
+        self._sync_selection_ui()
+        self.statusBar().showMessage(f"Captured motion '{motion.name}' ({motion.frame_count} frames)")
+
+    def _insert_motion_dialog(self) -> None:
+        if self.mode.name != "Animate":
+            return
+        sk = self.project.skeleton
+        limb = sk.limb_for_bone(self.selection.bone_id) if self.selection.bone_id else None
+        if limb is None or not limb.mounted or not limb.motions:
+            return
+        motion_id = self.motion_combo.currentData()
+        motion = limb.motion(motion_id) if motion_id else None
+        if motion is None:
+            return
+        self.push_undo()
+        start_frame = self._anim_frame
+        insert_motion(sk, self.project.animation, limb, motion, start_frame)
+        self._apply_anim_frame(self._anim_frame)
+        self._refresh_timeline()
+        self.canvas.rebuild()
+        self.statusBar().showMessage(f"Inserted '{motion.name}' at frame {start_frame}")
+
+    def import_image(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Import PNG", "", "PNG Images (*.png *.PNG)", options=self._dlg_options
+        )
+        if not paths:
+            return
+        self.push_undo()
+        centre = self.canvas.mapToScene(self.canvas.viewport().rect().center())
+        image = None
+        for i, path in enumerate(paths):
+            # Stagger multi-file imports so they don't land stacked exactly on
+            # top of one another and hide each other.
+            image = self.project.skeleton.add_image(path, centre.x() - 80 + i * 24, centre.y() - 80 + i * 24)
+        self._refresh_all()
+        self.select_image(image.id)
+        if len(paths) == 1:
+            self.statusBar().showMessage(f"Imported {Path(paths[0]).name} — position it, select ≥2 joints, then Attach")
+        else:
+            self.statusBar().showMessage(f"Imported {len(paths)} images — position each, select ≥2 joints, then Attach")
+
+    def _rebuild_attach_point_rows(self, *_args) -> None:
+        while self.attach_points_layout.count():
+            item = self.attach_points_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self._attach_point_combos = []
+        skeleton = self.project.skeleton
+        count = self.attach_count_combo.currentData() or 2
+        for i in range(count):
+            combo = QComboBox()
+            combo.addItem("— choose pivot —", None)
+            for pid in skeleton.pivots:
+                combo.addItem(self._pivot_label(pid), pid)
+            if i < len(self._attach_preselect):
+                idx = combo.findData(self._attach_preselect[i])
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+            self.attach_points_layout.addWidget(combo)
+            self._attach_point_combos.append(combo)
+
+    def _rebuild_attached_points_list(self, image) -> None:
+        while self.attached_points_layout.count():
+            item = self.attached_points_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        if not image.pivot_ids:
+            self.attached_points_layout.addWidget(QLabel("not attached"))
+            return
+        for pid in image.pivot_ids:
+            row = QWidget()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.addWidget(QLabel(self._pivot_label(pid)), 1)
+            edit_btn = QPushButton("✎")
+            edit_btn.setFixedWidth(24)
+            edit_btn.setToolTip("Select this pivot to edit its position")
+            edit_btn.clicked.connect(lambda _checked=False, p=pid: self.select_pivot(p))
+            row_layout.addWidget(edit_btn)
+            self.attached_points_layout.addWidget(row)
+
+    def attach_image_to_points(self) -> None:
+        if not self.mode.allows_structure_changes or not self.selection.image_id:
+            return
+        pivot_ids = [c.currentData() for c in self._attach_point_combos]
+        pivot_ids = [p for p in pivot_ids if p]
+        if len(pivot_ids) < 2 or len(set(pivot_ids)) != len(pivot_ids):
+            self.statusBar().showMessage("Pick at least 2 distinct pivots to attach to")
+            return
+        image_id = self.selection.image_id
+        self.push_undo()
+        if self.project.skeleton.attach_image_layer(image_id, pivot_ids):
+            self.canvas.rebuild()
+            self._refresh_tree()
+            self.select_image(image_id)
+            self.statusBar().showMessage("Image attached — it now follows and scales with those joints")
+        else:
+            self._undo_stack.pop()
+            self._update_undo_action()
+
+    def _apply_image_scale(self, *_args) -> None:
+        if not self.mode.allows_structure_changes or not self.selection.image_id:
+            return
+        image = self.project.skeleton.images.get(self.selection.image_id)
+        if not image or image.bound:
+            return
+        self.push_undo(coalesce=f"imgscale:{image.id}")
+        image.scale_x = self.scale_x_spin.value()
+        image.scale_y = self.scale_y_spin.value()
+        self.canvas.rebuild()
+
+    def _apply_image_rotation(self, *_args) -> None:
+        if not self.mode.allows_structure_changes or not self.selection.image_id:
+            return
+        image = self.project.skeleton.images.get(self.selection.image_id)
+        if not image or image.bound:
+            return
+        self.push_undo(coalesce=f"imgrot:{image.id}")
+        image.rotation = self.image_rot_spin.value()
+        self.canvas.rebuild()
+
+    def flip_image(self, axis: str) -> None:
+        if not self.mode.allows_structure_changes or not self.selection.image_id:
+            return
+        image = self.project.skeleton.images.get(self.selection.image_id)
+        if not image or image.bound:
+            return
+        self.push_undo()
+        if axis == "h":
+            image.scale_x = -image.scale_x
+        else:
+            image.scale_y = -image.scale_y
+        self.canvas.rebuild()
+        self._sync_selection_ui()
+
+    def detach_image(self) -> None:
+        if not self.selection.image_id:
+            return
+        self.push_undo()
+        self.project.skeleton.detach_image_layer(self.selection.image_id)
+        self.canvas.rebuild()
+        self._refresh_tree()
+        self._sync_tree_selection()
+        self._sync_selection_ui()
+
+    def _restack_image(self, direction: int) -> None:
+        image = self.project.skeleton.images.get(self.selection.image_id)
+        if not image:
+            return
+        self.push_undo(coalesce=f"z:{image.id}")
+        image.z_index += direction
+        self.canvas.rebuild()
+
+    def select_image(self, image_id: str) -> None:
+        self.selection.select_image(image_id)
+        self._after_selection_change()
+
+    def select_pivots(self, pivot_ids) -> None:
+        ids = list(pivot_ids)
+        self.selection.pivot_ids = set(ids)
+        self.selection.pivot_id = ids[-1] if ids else None
+        self.selection.bone_id = self.selection.image_id = None
+        self.selection.bone_ids = set()
+        self._after_selection_change()
+
+    def toggle_pivot(self, pivot_id: str) -> None:
+        self.selection.toggle_pivot(pivot_id)
+        self._after_selection_change()
+
+    def _after_selection_change(self) -> None:
+        self._undo_tag = None
+        self._sync_selection_ui()
+        self._sync_tree_selection()
+        self.canvas._style_selection()
+        self.canvas.update()
+
+    def select_bone(self, bone_id: str) -> None:
+        self.selection.select_bone(bone_id)
+        self._after_selection_change()
+
+    def select_bones(self, bone_ids, primary: str | None = None) -> None:
+        self.selection.set_bones(bone_ids, primary)
+        self._after_selection_change()
+
+    def toggle_bone(self, bone_id: str) -> None:
+        self.selection.toggle_bone(bone_id)
+        self._after_selection_change()
+
+    def select_pivot(self, pivot_id: str) -> None:
+        self.selection.select_pivot(pivot_id)
+        self._after_selection_change()
+
+    def select_all_bones(self) -> None:
+        bone_ids = list(self.project.skeleton.bones)
+        if bone_ids:
+            self.select_bones(bone_ids)
+
+    def select_none(self) -> None:
+        self.selection.clear()
+        self._after_selection_change()
+
+    def invert_selection(self) -> None:
+        all_ids = set(self.project.skeleton.bones)
+        inverted = all_ids - self.selection.bone_ids
+        self.select_bones(inverted)
+
+    def _toggle_layers_panel(self) -> None:
+        self.layers_panel.setVisible(self.layers_view_action.isChecked())
+
+    def _tree_selected(self) -> None:
+        items = self.tree.selectedItems()
+        data = [it.data(0, Qt.UserRole) for it in items]
+        bone_ids = [oid for kind, oid in data if kind == "bone"]
+        pivot_ids = [oid for kind, oid in data if kind == "pivot"]
+        image_ids = [oid for kind, oid in data if kind == "image"]
+        group_ids = [oid for kind, oid in data if kind == "group"]
+        if bone_ids:
+            # de-dupe while keeping order (folder + line rows share an id)
+            seen = list(dict.fromkeys(bone_ids))
+            self.select_bones(seen, seen[-1])
+        elif pivot_ids:
+            self.select_pivots(dict.fromkeys(pivot_ids))
+        elif image_ids:
+            self.select_image(image_ids[-1])
+        elif group_ids:
+            group = self.project.skeleton.groups.get(group_ids[-1])
+            if group and group.bone_ids:
+                self.select_bones(group.bone_ids, group.bone_ids[-1])
+
+    def _sync_tree_selection(self) -> None:
+        if self.selection.image_id:
+            targets = {("image", self.selection.image_id)}
+        elif self.selection.pivot_ids:
+            targets = {("pivot", pid) for pid in self.selection.pivot_ids}
+        else:
+            targets = {("bone", bid) for bid in self.selection.bone_ids}
+        self.tree.blockSignals(True)
+        self.tree.clearSelection()
+        it = QTreeWidgetItemIterator(self.tree)
+        while it.value():
+            if it.value().data(0, Qt.UserRole) in targets:
+                it.value().setSelected(True)
+            it += 1
+        self.tree.blockSignals(False)
+
+    def spawn_child_bone(self) -> None:
+        if not self.mode.allows_structure_changes or not self.selection.pivot_id:
+            return
+        self.push_undo()
+        bone = self.project.skeleton.spawn_child_bone(self.selection.pivot_id)
+        if not bone:
+            self._undo_stack.pop()
+            self._update_undo_action()
+            return
+        self.canvas.rebuild()
+        self._refresh_tree()
+        self.select_bone(bone.id)
+        self.statusBar().showMessage(f"Spawned {bone.name}")
+
+    def _pivot_label(self, pivot_id: str) -> str:
+        parts = []
+        for bone in self.project.skeleton.bones_for_pivot(pivot_id):
+            end = "start" if bone.start_pivot_id == pivot_id else "end"
+            parts.append(f"{bone.name} {end}")
+        pivot = self.project.skeleton.pivots[pivot_id]
+        return " / ".join(parts) if parts else f"free ({pivot.x:.0f}, {pivot.y:.0f})"
+
+    def merge_pivot(self) -> None:
+        if not self.mode.allows_structure_changes or not self.selection.pivot_id:
+            return
+        target = self.merge_combo.currentData()
+        if not target:
+            return
+        self.push_undo()
+        if not self.project.skeleton.merge_pivots(self.selection.pivot_id, target):
+            self._undo_stack.pop()
+            self._update_undo_action()
+            self.statusBar().showMessage("Cannot combine those pivots")
+            return
+        self.canvas.rebuild()
+        self._refresh_tree()
+        self.select_pivot(target)
+        self.statusBar().showMessage("Pivots combined")
+
+    def _apply_pivot_inspector(self, *_args) -> None:
+        structure = self.mode.allows_structure_changes
+        pose_ok = getattr(self.mode, "allows_pose_changes", False)
+        if (not structure and not pose_ok) or len(self.selection.pivot_ids) != 1:
+            return
+        pivot = self.project.skeleton.pivots.get(self.selection.pivot_id)
+        if not pivot or pivot.pinned_to:
+            return
+        self.push_undo(coalesce=f"pivot:{pivot.id}")
+        if structure:
+            pivot.elasticity = self.elasticity_spin.value()
+        self.project.skeleton.drag_pivot(pivot.id, self.px_spin.value(), self.py_spin.value())
+        self.canvas.rebuild()
+        if pose_ok and not structure:
+            self.on_pose_edited()
+
+    def _apply_slide(self, *_args) -> None:
+        if not self.mode.allows_structure_changes or len(self.selection.pivot_ids) != 1:
+            return
+        pivot = self.project.skeleton.pivots.get(self.selection.pivot_id)
+        if not pivot or not pivot.pinned_to:
+            return
+        self.push_undo(coalesce=f"slide:{pivot.id}")
+        if self.project.skeleton.set_pin_slide(pivot.id, self.slide_spin.value()):
+            self.canvas.rebuild()
+        else:
+            self._undo_stack.pop()
+            self._update_undo_action()
+
+    def _apply_group_lock(self, checked: bool) -> None:
+        if not self.mode.allows_structure_changes or not self.selection.bone_id:
+            return
+        group = self.project.skeleton.group_for_bone(self.selection.bone_id)
+        if not group or group.locked == checked:
+            return
+        self.push_undo()
+        self.project.skeleton.set_group_locked(group.id, checked)
+        self.canvas.rebuild()
+        self._refresh_tree()
+        self._sync_tree_selection()
+        self._sync_selection_ui()
+
+    def _sync_selection_ui(self) -> None:
+        skeleton = self.project.skeleton
+        bone = skeleton.bones.get(self.selection.bone_id) if self.selection.bone_id else None
+        single_pivot = len(self.selection.pivot_ids) == 1
+        pivot = skeleton.pivots.get(self.selection.pivot_id) if single_pivot else None
+        multi_pivots = len(self.selection.pivot_ids) >= 2
+        image = skeleton.images.get(self.selection.image_id) if self.selection.image_id else None
+        extra = len(self.selection.bone_ids) - 1
+        if bone:
+            self.inspector.setTitle(f"Bone · {bone.name}" + (f"  (+{extra} more)" if extra > 0 else ""))
+        elif pivot:
+            self.inspector.setTitle("Pivot")
+        elif multi_pivots:
+            self.inspector.setTitle(f"{len(self.selection.pivot_ids)} pivots")
+        elif image:
+            self.inspector.setTitle(f"Image · {image.name}" + ("  (attached)" if image.bound else "  (free)"))
+        else:
+            self.inspector.setTitle("Nothing selected")
+        structural_target = bone is not None or pivot is not None or multi_pivots
+        self.actions_box.setVisible(structural_target or image is not None)
+        can_edit = self.mode.allows_structure_changes
+        self.action_delete_btn.setEnabled(can_edit and (structural_target or image is not None))
+        self.action_flip_h_btn.setEnabled(can_edit and structural_target)
+        self.action_flip_v_btn.setEnabled(can_edit and structural_target)
+        self.action_group_btn.setEnabled(can_edit and bool(self.selection.bone_ids))
+        self.action_ungroup_btn.setEnabled(can_edit and bool(self.selection.bone_ids))
+        self.action_save_limb_btn.setEnabled(can_edit and bool(self.selection.bone_ids))
+        for w in self._bone_rows:
+            self._form.setRowVisible(w, bone is not None)
+        for w in self._group_rows:
+            self._form.setRowVisible(w, False)
+        for w in self._limb_rows:
+            self._form.setRowVisible(w, False)
+        for w in self._pivot_rows:
+            self._form.setRowVisible(w, pivot is not None)
+        for w in self._image_rows:
+            self._form.setRowVisible(w, image is not None)
+        if image is not None:
+            self.detach_btn.setEnabled(image.bound)
+            for w in self._free_image_rows:
+                self._form.setRowVisible(w, not image.bound)
+                w.setEnabled(not image.bound and self.mode.allows_structure_changes)
+            for w in (self.image_rot_spin, self.scale_x_spin, self.scale_y_spin):
+                w.blockSignals(True)
+            self.image_rot_spin.setValue(image.rotation)
+            self.scale_x_spin.setValue(image.scale_x)
+            self.scale_y_spin.setValue(image.scale_y)
+            for w in (self.image_rot_spin, self.scale_x_spin, self.scale_y_spin):
+                w.blockSignals(False)
+            self._attach_preselect = list(image.pivot_ids) if image.pivot_ids else []
+            count = len(image.pivot_ids) if image.pivot_ids else 2
+            self.attach_count_combo.blockSignals(True)
+            idx = self.attach_count_combo.findData(count)
+            self.attach_count_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            self.attach_count_combo.blockSignals(False)
+            self._rebuild_attach_point_rows()
+            self._rebuild_attached_points_list(image)
+        structure = self.mode.allows_structure_changes
+        pose_ok = getattr(self.mode, "allows_pose_changes", False)
+        enabled = bone is not None and structure
+        for w in self._bone_rows:
+            w.setEnabled(enabled)
+        # Rotation is poseable in Animate mode.
+        self.rot_spin.setEnabled(bone is not None and (structure or pose_ok))
+        structure = self.mode.allows_structure_changes
+        pose_ok = getattr(self.mode, "allows_pose_changes", False)
+        pivot_enabled = pivot is not None and not pivot.pinned_to and (structure or pose_ok)
+        self.px_spin.setEnabled(pivot_enabled)
+        self.py_spin.setEnabled(pivot_enabled)
+        self.elasticity_spin.setEnabled(pivot is not None and self.mode.allows_structure_changes)
+        self.spawn_child_btn.setEnabled(pivot is not None and self.mode.allows_structure_changes)
+        slide_helper = None
+        if pivot and pivot.pinned_to:
+            target = skeleton.pivots.get(pivot.pinned_to)
+            if target and target.on_bone in skeleton.bones:
+                slide_helper = target
+        self.slide_spin.setEnabled(slide_helper is not None and self.mode.allows_structure_changes)
+        if pivot:
+            for w in (self.px_spin, self.py_spin, self.elasticity_spin, self.slide_spin):
+                w.blockSignals(True)
+            self.px_spin.setValue(pivot.x)
+            self.py_spin.setValue(pivot.y)
+            self.elasticity_spin.setValue(pivot.elasticity)
+            if slide_helper is not None:
+                host = skeleton.bones[slide_helper.on_bone]
+                self.slide_spin.setValue(slide_helper.on_bone_t)
+                self.pin_label.setText(f"sliding on {host.name} @ {slide_helper.on_bone_t:.2f}")
+            else:
+                self.slide_spin.setValue(0.0)
+                self.pin_label.setText(f"pinned → {pivot.pinned_to[:8]}" if pivot.pinned_to else "free")
+            for w in (self.px_spin, self.py_spin, self.elasticity_spin, self.slide_spin):
+                w.blockSignals(False)
+            self.merge_combo.blockSignals(True)
+            self.merge_combo.clear()
+            others = [pid for pid in skeleton.pivots if pid != pivot.id]
+            for pid in others:
+                self.merge_combo.addItem(self._pivot_label(pid), pid)
+            self.merge_combo.blockSignals(False)
+            self.merge_combo.setEnabled(bool(others) and self.mode.allows_structure_changes)
+            self.merge_btn.setEnabled(bool(others) and self.mode.allows_structure_changes)
+        if bone:
+            blocked = (self.name_edit, self.rot_spin, self.length_spin, self.lock_check, self.anchor_check)
+            for w in blocked:
+                w.blockSignals(True)
+            self.name_edit.setText(bone.name)
+            self.rot_spin.setValue(bone.rotation)
+            self.length_spin.setValue(bone.length)
+            self.lock_check.setChecked(bone.locked)
+            self.anchor_check.setChecked(bone.anchor)
+            for w in blocked:
+                w.blockSignals(False)
+            self.length_spin.setEnabled(enabled and not skeleton.is_effectively_locked(bone.id))
+            group = skeleton.group_for_bone(bone.id)
+            for w in self._group_rows:
+                self._form.setRowVisible(w, group is not None)
+            if group:
+                self.group_label.setText(group.name)
+                self.group_lock_check.blockSignals(True)
+                self.group_lock_check.setChecked(group.locked)
+                self.group_lock_check.blockSignals(False)
+                self.group_lock_check.setEnabled(enabled)
+            # Limb/Motion — only for a bone on a *mounted* limb, in Animate
+            # mode (Capture/Insert both operate on animation data, not
+            # anything Edit-mode has a use for).
+            limb = skeleton.limb_for_bone(bone.id)
+            show_limb = limb is not None and limb.mounted and self.mode.name == "Animate"
+            for w in self._limb_rows:
+                self._form.setRowVisible(w, show_limb)
+            if show_limb:
+                self.limb_label.setText(limb.name)
+                self.motion_combo.blockSignals(True)
+                self.motion_combo.clear()
+                for m in limb.motions:
+                    self.motion_combo.addItem(f"{m.name} ({m.frame_count}f)", m.id)
+                self.motion_combo.blockSignals(False)
+                self.insert_motion_btn.setEnabled(bool(limb.motions) and not self._posing_locked)
+                self.capture_motion_btn.setEnabled(not self._posing_locked)
+
+    def _inspector_changed(self, *_args) -> None:
+        self.apply_inspector()
+
+    def apply_inspector(self) -> None:
+        if not self.selection.bone_id:
+            return
+        structure = self.mode.allows_structure_changes
+        pose_ok = getattr(self.mode, "allows_pose_changes", False)
+        if not structure and not pose_ok:
+            return
+        skeleton = self.project.skeleton
+        bone = skeleton.bones.get(self.selection.bone_id)
+        if not bone:
+            return
+        self.push_undo(coalesce=f"bone:{sorted(self.selection.bone_ids)}")
+        if structure:
+            locked = self.lock_check.isChecked()
+            anchored = self.anchor_check.isChecked()
+            for bid in self.selection.bone_ids:
+                other = skeleton.bones.get(bid)
+                if other:
+                    other.locked = locked
+                    other.anchor = anchored
+            bone.name = self.name_edit.text().strip() or bone.name
+        # Rotation is a pose change — allowed in both Edit and Animate.
+        new_rotation = self.rot_spin.value()
+        if (structure or pose_ok) and round(new_rotation, 6) != round(bone.rotation, 6):
+            skeleton.set_bone_rotation(bone.id, new_rotation)
+        if structure:
+            new_length = self.length_spin.value()
+            if not skeleton.is_effectively_locked(bone.id) and round(new_length, 6) != round(bone.length, 6):
+                skeleton.set_bone_length(bone.id, new_length)
+        self.canvas.rebuild()
+        self._refresh_tree()
+        self._sync_tree_selection()
+        self._sync_selection_ui()
+        if pose_ok and not structure:
+            self.on_pose_edited()
+
+    def _layer_group(self, label: str) -> QTreeWidgetItem:
+        group = QTreeWidgetItem([label])
+        group.setFlags(group.flags() & ~Qt.ItemIsSelectable)
+        group.setData(0, Qt.UserRole, ("layer-group", label))
+        self.tree.addTopLevelItem(group)
+        group.setExpanded(True)
+        return group
+
+    def _refresh_tree(self) -> None:
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        skeleton = self.project.skeleton
+
+        bones_group = self._layer_group("Bones")
+
+        def add(parent_item, bone):
+            folder = QTreeWidgetItem([bone.name])
+            folder.setData(0, Qt.UserRole, ("bone", bone.id))
+            (parent_item.addChild(folder) if parent_item else bones_group.addChild(folder))
+            tags = ("  (rigid)" if skeleton.is_effectively_locked(bone.id) else "") + ("  (anchor)" if bone.anchor else "")
+            line = QTreeWidgetItem(["— bone" + tags])
+            line.setData(0, Qt.UserRole, ("bone", bone.id))
+            line.setFlags(line.flags() & ~Qt.ItemIsSelectable)
+            folder.addChild(line)
+            for label, pid in (("● start pivot", bone.start_pivot_id), ("● end pivot", bone.end_pivot_id)):
+                pit = QTreeWidgetItem([label])
+                pit.setData(0, Qt.UserRole, ("pivot", pid))
+                folder.addChild(pit)
+            for child in skeleton.children_of(bone.id):
+                add(folder, child)
+            folder.setExpanded(True)
+        for root in skeleton.roots():
+            add(None, root)
+
+        if skeleton.groups:
+            groups_group = self._layer_group("Bone Groups")
+            for group in sorted(skeleton.groups.values(), key=lambda g: g.name.lower()):
+                item = QTreeWidgetItem([group.name + (f"  (fused, {len(group.bone_ids)} bones)"
+                                                        if group.locked else f"  ({len(group.bone_ids)} bones)")])
+                item.setData(0, Qt.UserRole, ("group", group.id))
+                groups_group.addChild(item)
+
+        if skeleton.images:
+            # Top-to-bottom by z_index (highest drawn first) — the same
+            # stacking order Bring Forward/Send Back (_restack_image) edits.
+            images_group = self._layer_group("Images")
+            for img in sorted(skeleton.images.values(), key=lambda i: -i.z_index):
+                item = QTreeWidgetItem([img.name + ("  (attached)" if img.bound else "  (free)")])
+                item.setData(0, Qt.UserRole, ("image", img.id))
+                images_group.addChild(item)
+        self.tree.blockSignals(False)
+
+    def _refresh_all(self) -> None:
+        self._refresh_tree()
+        self._sync_tree_selection()
+        self.canvas.set_skeleton(self.project.skeleton)
+        self._sync_selection_ui()
+        self._update_undo_action()
+
+    # -- Animate mode -------------------------------------------------------
+
+    def _enter_animate(self) -> None:
+        anim = self.project.animation
+        anim.ensure_rest(self.project.skeleton)
+        if not anim.poses:
+            # Seed frame 0 with the current rest pose so the timeline has an anchor.
+            anim.set_pose(0, capture_pose(self.project.skeleton))
+        self._anim_frame = 0
+        self._apply_anim_frame(0)
+        self._refresh_timeline()
+
+    def _refresh_timeline(self) -> None:
+        anim = self.project.animation
+        pending: set[int] = set()
+        if self._solve_pending_start is not None:
+            pending.add(self._solve_pending_start)
+        self.timeline.set_state(
+            anim.frame_count,
+            self._anim_frame,
+            set(anim.set_frames()),
+            pending=pending,
+        )
+
+    def _on_timeline_frame(self, frame: int) -> None:
+        if self.mode.name != "Animate":
+            return
+        # Auto-mark the frame we are leaving if the user has been posing it.
+        self._anim_frame = frame
+        self._apply_anim_frame(frame)
+        self._refresh_timeline()
+
+    def _onion_skin_toggled(self, enabled: bool) -> None:
+        self.canvas.set_onion_skin(enabled, self.timeline.onion_spin.value())
+
+    def _onion_range_changed(self, value: int) -> None:
+        self.canvas.set_onion_skin(self.timeline.onion_btn.isChecked(), value)
+
+    def _apply_anim_frame(self, frame: int) -> None:
+        anim = self.project.animation
+        pose = anim.pose_for_display(frame)
+        if pose:
+            apply_pose(self.project.skeleton, pose)
+        self.canvas.rebuild()
+        self._sync_selection_ui()
+
+    def on_pose_edited(self) -> None:
+        """Called by the canvas after a drag settles — commit pose as Set on current frame."""
+        if self.mode.name != "Animate" or self._posing_locked:
+            return
+        self.project.animation.set_pose(self._anim_frame, capture_pose(self.project.skeleton))
+        self._refresh_timeline()
+        self.statusBar().showMessage(f"Set frame {self._anim_frame}")
+
+    def _mark_pose(self) -> None:
+        if self.mode.name != "Animate" or self._posing_locked:
+            return
+        self.push_undo()
+        self.project.animation.set_pose(self._anim_frame, capture_pose(self.project.skeleton))
+        self._refresh_timeline()
+        self.statusBar().showMessage(f"Set frame {self._anim_frame}")
+
+    def _clear_pose(self) -> None:
+        if self.mode.name != "Animate" or self._posing_locked:
+            return
+        if self._anim_frame not in self.project.animation.poses:
+            return
+        self.push_undo()
+        self.project.animation.clear_pose(self._anim_frame)
+        self._apply_anim_frame(self._anim_frame)
+        self._refresh_timeline()
+        self.statusBar().showMessage(f"Cleared set on frame {self._anim_frame}")
+
+    def _clear_frame_range(self, lo: int, hi: int) -> None:
+        """The timeline widget already confirmed this via its own dialog —
+        this just does the model mutation, since only the editor holds
+        `self.project.animation`."""
+        if self.mode.name != "Animate" or self._posing_locked:
+            return
+        self.push_undo()
+        self.project.animation.clear_range(lo, hi)
+        self._apply_anim_frame(self._anim_frame)
+        self._refresh_timeline()
+        self.timeline.clear_range_selection()
+        self.statusBar().showMessage(f"Cleared frames {lo}-{hi}")
+
+    def _remove_frame_range(self, lo: int, hi: int) -> None:
+        if self.mode.name != "Animate" or self._posing_locked:
+            return
+        self.push_undo()
+        self.project.animation.remove_range(lo, hi)
+        n = hi - lo + 1
+        if self._anim_frame > hi:
+            self._anim_frame -= n
+        elif self._anim_frame >= lo:
+            self._anim_frame = lo
+        self._anim_frame = max(0, min(self._anim_frame, self.project.animation.frame_count - 1))
+        self._apply_anim_frame(self._anim_frame)
+        self._refresh_timeline()
+        self.timeline.clear_range_selection()
+        self.statusBar().showMessage(f"Removed frames {lo}-{hi} and shifted the rest left")
+
+    def _set_frame_count(self, count: int) -> None:
+        anim = self.project.animation
+        count = max(2, count)
+        losing = sorted(f for f in anim.poses if f >= count)
+        if losing:
+            reply = QMessageBox.question(
+                self,
+                "Shrink timeline?",
+                f"Reducing the timeline to {count} frames will permanently "
+                f"delete {len(losing)} set frame(s), from frame {losing[0]} "
+                f"to {losing[-1]}. Continue?",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                # Revert the spinbox/bar display back to the unchanged state.
+                self._refresh_timeline()
+                return
+        anim.frame_count = count
+        for f in losing:
+            del anim.poses[f]
+        if self._anim_frame >= anim.frame_count:
+            self._anim_frame = anim.frame_count - 1
+            self._apply_anim_frame(self._anim_frame)
+        self._refresh_timeline()
+
+    # -- Solve: explicit start/end marking (right-click on the timeline) ----
+    #
+    # There is no "nearest posed frame" guessing here on purpose — a prior
+    # version tried to infer the segment from playhead proximity, but once
+    # any range has been solved every frame in it has data, so "nearest"
+    # stops meaning "the frame you actually meant." Requiring an explicit
+    # right-click on both ends removes the guess entirely, including for
+    # the fix-a-middle-frame case, which is just this gesture done twice.
+
+    def _on_timeline_right_click(self, frame: int, global_pos) -> None:
+        if self.mode.name != "Animate":
+            return
+        anim = self.project.animation
+        menu = QMenu(self)
+        if self._solve_pending_start is None:
+            if anim.is_set(frame):
+                act = menu.addAction(f"Mark frame {frame} as Solve start (posed)")
+                act.triggered.connect(lambda: self._mark_solve_start(frame))
+            else:
+                act = menu.addAction("Frame must be set before it can start a Solve")
+                act.setEnabled(False)
+        else:
+            start = self._solve_pending_start
+            if frame == start:
+                act = menu.addAction(f"Cancel Solve start (frame {start})")
+                act.triggered.connect(self._cancel_posing)
+            elif anim.is_set(frame):
+                act = menu.addAction(f"Solve to frame {frame} (end)")
+                act.triggered.connect(lambda: self._mark_solve_end(frame))
+            else:
+                act = menu.addAction("Frame must be set before it can end a Solve")
+                act.setEnabled(False)
+            menu.addSeparator()
+            cancel_act = menu.addAction("Cancel posing")
+            cancel_act.triggered.connect(self._cancel_posing)
+        menu.exec(global_pos)
+
+    def _mark_solve_start(self, frame: int) -> None:
+        # Frame becomes transiently "Posed" until Solve completes or is canceled.
+        self._solve_pending_start = frame
+        self._set_posing_locked(
+            True,
+            f"Posed: frame {frame} (Solve start) — right-click another Set frame to end, or Cancel Solve.",
+        )
+        self._refresh_timeline()
+        self.statusBar().showMessage(f"Solve start: frame {frame} is posed (pending).")
+
+
+    def _mark_solve_end(self, frame: int) -> None:
+        start = self._solve_pending_start
+        if start is None:
+            return
+        a, b = (start, frame) if start <= frame else (frame, start)
+        anim = self.project.animation
+        pose_a, pose_b = anim.get_pose(a), anim.get_pose(b)
+        self._solve_pending_start = None
+        self._set_posing_locked(False)
+        if a == b or not pose_a or not pose_b:
+            self.statusBar().showMessage("Solve needs two distinct set frames.")
+            return
+        self.push_undo()
+        filled = solve_segment(self.project.skeleton, pose_a, pose_b, a, b)
+        for f, pose in filled.items():
+            anim.set_pose(f, pose)
+        self._anim_frame = b
+        self._apply_anim_frame(b)
+        self._refresh_timeline()
+        self.statusBar().showMessage(f"Solved frames {a} → {b} ({b - a + 1} frames)")
+
+    def _cancel_posing(self) -> None:
+        if self._solve_pending_start is None:
+            return
+        self._solve_pending_start = None
+        self._set_posing_locked(False)
+        self.statusBar().showMessage("Solve canceled — frames left unchanged.")
+
+    def _set_posing_locked(self, locked: bool, pending_text: str = "") -> None:
+        """Lock everything that could modify the rig/canvas or leave Animate
+        context while a Solve start/end pair is pending. Pan, zoom, and
+        timeline scrubbing stay available — they can't touch frame data."""
+        self._posing_locked = locked
+        self.canvas.posing_locked = locked
+        for action in self._lockable_actions:
+            action.setEnabled(not locked)
+        if not locked:
+            # undo_action's enabled state depends on stack contents, not just
+            # the lock — restore that instead of leaving it force-enabled.
+            self._update_undo_action()
+        self.tree.setEnabled(not locked)
+        self.inspector.setEnabled(not locked)
+        self.timeline.set_locked(locked, pending_text)
+
+    def _play_toggled(self, on: bool) -> None:
+        from PySide6.QtCore import QTimer
+        if on:
+            if self._play_timer is None:
+                self._play_timer = QTimer(self)
+                self._play_timer.timeout.connect(self._play_tick)
+            ms = max(16, int(1000 / max(1.0, self.project.animation.fps)))
+            self._play_timer.start(ms)
+        else:
+            self._stop_playback()
+
+    def _play_tick(self) -> None:
+        anim = self.project.animation
+        nxt = self._anim_frame + 1
+        if nxt >= anim.frame_count:
+            nxt = 0
+        self._anim_frame = nxt
+        self._apply_anim_frame(nxt)
+        self._refresh_timeline()
+
+    def _stop_playback(self) -> None:
+        if self._play_timer is not None:
+            self._play_timer.stop()
+        if hasattr(self, "timeline"):
+            self.timeline.play_btn.blockSignals(True)
+            self.timeline.play_btn.setChecked(False)
+            self.timeline.play_btn.setText("Play")
+            self.timeline.play_btn.blockSignals(False)
+
+    def export_webp_dialog(self) -> None:
+        selected, _ = QFileDialog.getSaveFileName(
+            self, "Transparent Export (WebP)", "animation.webp", "WebP (*.webp)", options=self._dlg_options
+        )
+        if not selected:
+            return
+        from ..viewport.export import export_transparent_webp
+        progress = self._make_export_progress("Exporting WebP…", self.project.animation.frame_count)
+        try:
+            n = export_transparent_webp(
+                self.project.skeleton, self.project.animation, Path(selected),
+                progress_callback=self._export_progress_callback(progress),
+            )
+            progress.close()
+            if n:
+                self.statusBar().showMessage(f"Exported {n} frame(s) → {Path(selected).name}")
+            else:
+                self.statusBar().showMessage("Export canceled.")
+        except Exception as exc:
+            progress.close()
+            QMessageBox.warning(self, "Export failed", str(exc))
+
+    def export_mp4_dialog(self) -> None:
+        selected, _ = QFileDialog.getSaveFileName(
+            self, "Video Export (MP4)", "animation.mp4", "MP4 (*.mp4)", options=self._dlg_options
+        )
+        if not selected:
+            return
+        choice = QMessageBox.question(
+            self,
+            "Video background",
+            "Use green screen background?\n\nYes = green, No = black",
+            QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+        )
+        if choice == QMessageBox.Cancel:
+            return
+        bg = "green" if choice == QMessageBox.Yes else "black"
+        from ..viewport.export import export_video_mp4
+        progress = self._make_export_progress("Exporting MP4…", self.project.animation.frame_count)
+        try:
+            n = export_video_mp4(
+                self.project.skeleton,
+                self.project.animation,
+                Path(selected),
+                background=bg,
+                progress_callback=self._export_progress_callback(progress),
+            )
+            progress.close()
+            if n:
+                self.statusBar().showMessage(f"Exported {n} frame(s) → {Path(selected).name}")
+            else:
+                self.statusBar().showMessage("Export canceled.")
+        except Exception as exc:
+            progress.close()
+            QMessageBox.warning(self, "Export failed", str(exc))
+
+    def _make_export_progress(self, label: str, total: int) -> "QProgressDialog":
+        """A window-modal progress dialog for exports.
+
+        Window-modal (QProgressDialog's default) blocks further interaction
+        with this window without a separate lock mechanism, since export
+        mutates the same skeleton the canvas would otherwise be showing.
+        Rendering + encoding still runs on the main thread (it mutates
+        skeleton state that isn't safe to touch from a worker thread without
+        a lot more plumbing) — but processing events every frame, via
+        _export_progress_callback below, keeps the window painting and
+        responsive instead of appearing to freeze for the export's duration.
+        """
+        dlg = QProgressDialog(label, "Cancel", 0, max(1, total), self)
+        dlg.setMinimumDuration(0)
+        dlg.setValue(0)
+        dlg.show()
+        return dlg
+
+    def _export_progress_callback(self, dlg: "QProgressDialog"):
+        def _cb(done: int, total: int) -> bool:
+            dlg.setMaximum(total)
+            dlg.setValue(done)
+            QApplication.processEvents()
+            return not dlg.wasCanceled()
+        return _cb
+
