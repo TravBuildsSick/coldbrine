@@ -11,7 +11,7 @@ from __future__ import annotations
 from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QRectF, Qt, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from ..theme import (
-    ABYSS, ACID, HAIRLINE, ION, PLASMA, TEXT_MUTED,
+    ABYSS, ACID, HAIRLINE, ION, PLASMA, TEXT, TEXT_MUTED,
     PLASMA_HEX,
 )
 from PySide6.QtWidgets import (
@@ -177,6 +177,16 @@ class TimelineBar(QWidget):
             path = QPainterPath()
             path.addRoundedRect(rect, radius, radius)
             p.fillPath(path, self._cell_color(i))
+            if i in self._pending:
+                # Non-color cue for "Posed / pending Solve" so the ION-vs-ACID
+                # distinction doesn't rest on hue alone — flagged during the
+                # theme-system review as an accessibility gap.
+                pen = QPen(TEXT)
+                pen.setWidthF(1.5)
+                pen.setStyle(Qt.PenStyle.DashLine)
+                p.setPen(pen)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawPath(path)
             if cell >= 10:
                 p.setPen(QPen(TEXT_MUTED))
                 p.drawText(rect, Qt.AlignCenter, str(i))

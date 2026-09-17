@@ -2,7 +2,8 @@ import sys
 from PySide6.QtWidgets import QApplication
 from .editor.editor import EditorWindow
 from .editor.welcome import WelcomeWindow
-from .theme import app_stylesheet
+from .theme import apply_theme
+from .project.settings import get_theme_id
 
 
 def main() -> None:
@@ -10,7 +11,7 @@ def main() -> None:
     app.setApplicationName("BoneRig")
     app.setOrganizationName("BoneRig")
     app.setStyle("Fusion")
-    app.setStyleSheet(app_stylesheet())
+    apply_theme(get_theme_id())
 
     windows: dict[str, object] = {}
 

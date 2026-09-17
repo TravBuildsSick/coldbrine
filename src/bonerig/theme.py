@@ -1,61 +1,162 @@
-"""Midnight Orchard — a deep violet void (3B1256, the app's main color) shading
-to near-black, lit by a garden of greens, teal, and magenta.
+"""Theme mechanism: applies a Theme (see theme_presets.py) at runtime.
 
-Text is deliberately very off-white (never pure white), warmed slightly pink
-to sit against the violet base.
+The rest of the codebase does `from ..theme import ABYSS, ION, ...` and uses
+those QColor objects directly in custom paintEvent code. To keep that working
+unchanged across a theme switch, apply_theme() MUTATES those same QColor
+objects in place (QColor.setNamedColor) rather than rebinding the module
+names — every existing import keeps pointing at the same object, so nothing
+else in the codebase needs to change. This works cleanly here specifically
+because every paintEvent in this app already reconstructs its QPen/QBrush
+objects fresh on every repaint (nothing caches a derived QPen/QBrush at
+long-lived scope) — so there's no stale-cache class of bug to guard against.
+If that ever stops being true for some widget, that widget needs to react to
+theme_changed and rebuild its own cached drawing resources; the signal below
+exists for exactly that.
+
+Default theme is Midnight Orchard — a deep violet void (3B1256) shading to
+near-black, lit by a garden of greens, teal, and magenta. Text is
+deliberately very off-white (never pure white), warmed slightly pink to sit
+against the violet base. Other palettes follow the same structure with
+different values — see theme_presets.py.
 """
 from __future__ import annotations
 
+from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QColor
 
-# --- Base — a tint/shade ramp built around 3B1256, the app's main color -----
-# Kept in the same tight, dark cluster as before (all under ~20% lightness)
-# so every existing dark-bg/bright-fg contrast relationship still holds —
-# PANEL (the main color) is the lightest of the five, same as PANEL sat
-# above ABYSS/CANVAS before.
-ABYSS = QColor("#130717")
-CANVAS = QColor("#1D0D25")
-RAISED = QColor("#271035")
-HAIRLINE = QColor("#311145")
-PANEL = QColor("#3B1256")    # the main color
+from .theme_presets import DEFAULT_THEME_ID, THEMES, Theme
 
-# --- Structure --------------------------------------------------------------
-BONE = QColor("#AE9AB9")
-SMOKE = QColor("#876B97")  # tendons, inactive chrome
+# --- Base — a tint/shade ramp, near-black to the palette's main color -------
+ABYSS = QColor()
+CANVAS = QColor()
+RAISED = QColor()
+HAIRLINE = QColor()
+PANEL = QColor()  # the palette's "main color"
 
-# --- Garden pops --------------------------------------------------------------
-ION = QColor("#26E286")      # pivots, focus — teal-green
-PLASMA = QColor("#A21E9F")   # selection, playhead — magenta
-ACID = QColor("#5EEA6A")     # posed / set frames — bright green
-GEL = QColor("#CB82C5")      # length handles, primary action — light magenta
-SHEEN = QColor("#97F0B6")    # hover / secondary glass — light teal
-ANCHOR = QColor("#40671E")   # anchor bones (only warm/muted note) — olive
+# --- Structure ----------------------------------------------------------
+BONE = QColor()
+SMOKE = QColor()  # tendons, inactive chrome
 
-# --- Onion skin (Animate mode ghost frames) ---------------------------------
-# Reuse existing garden pops rather than introduce new hues: past frames tint
-# magenta (GEL), future frames tint teal (SHEEN) — distinct from each other
-# and from ACID/PLASMA (which stay reserved for timeline frame state).
-ONION_BEFORE = GEL
-ONION_AFTER = SHEEN
+# --- Garden pops ----------------------------------------------------------
+ION = QColor()      # pivots, focus — also "Posed" (pending Solve) timeline cells
+PLASMA = QColor()   # selection, playhead, scoped-easing accent
+ACID = QColor()     # "Set" timeline cells
+GEL = QColor()      # length handles, primary action
+SHEEN = QColor()    # hover / secondary highlight
+ANCHOR = QColor()   # anchor bones (the one deliberately warm/muted note)
 
-# --- Text (very off-white — never pure #FFFFFF) -----------------------------
-TEXT = QColor("#F1E6EC")
-TEXT_MUTED = QColor("#AE9AB9")
-TEXT_DISABLED = QColor("#613E76")
+# --- Onion skin (Animate mode ghost frames) --------------------------------
+# Independently themeable (not forced aliases) — see Theme.onion_before/after
+# in theme_presets.py. All four built-ins currently derive these from
+# gel/sheen since nobody's picked bespoke ghost colors yet, but a palette can
+# override them.
+ONION_BEFORE = QColor()
+ONION_AFTER = QColor()
 
-# Hex strings for stylesheets
-TEXT_HEX = "#F1E6EC"
-TEXT_MUTED_HEX = "#AE9AB9"
-ABYSS_HEX = "#130717"
-CANVAS_HEX = "#1D0D25"
-PANEL_HEX = "#3B1256"
-RAISED_HEX = "#271035"
-HAIRLINE_HEX = "#311145"
-ION_HEX = "#26E286"
-PLASMA_HEX = "#A21E9F"
-ACID_HEX = "#5EEA6A"
-GEL_HEX = "#CB82C5"
-SHEEN_HEX = "#97F0B6"
+# --- Text (very off-white — never pure #FFFFFF) ----------------------------
+TEXT = QColor()
+TEXT_MUTED = QColor()
+TEXT_DISABLED = QColor()
+
+# Hex strings for stylesheet interpolation — regenerated by apply_theme()
+# alongside the QColor objects above. app_stylesheet() reads these as bare
+# module globals at call time, so it always reflects whichever theme is
+# currently active.
+TEXT_HEX = ""
+TEXT_MUTED_HEX = ""
+TEXT_DISABLED_HEX = ""
+ABYSS_HEX = ""
+CANVAS_HEX = ""
+PANEL_HEX = ""
+RAISED_HEX = ""
+HAIRLINE_HEX = ""
+ION_HEX = ""
+PLASMA_HEX = ""
+ACID_HEX = ""
+GEL_HEX = ""
+SHEEN_HEX = ""
+
+
+class _ThemeManager(QObject):
+    """Single source of truth for "which theme is active right now."
+
+    Deliberately small — one signal, no event bus. Anything that needs to
+    react to a theme change (the Settings dialog's own preselection, in
+    practice) connects to theme_changed; everything else just keeps
+    importing the QColor names above and gets the new values for free on
+    its next repaint.
+    """
+
+    theme_changed = Signal(str)  # emits the new theme's id
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._current_id = DEFAULT_THEME_ID
+
+    def current_id(self) -> str:
+        return self._current_id
+
+    def current_theme(self) -> Theme:
+        return THEMES.get(self._current_id, THEMES[DEFAULT_THEME_ID])
+
+
+theme_manager = _ThemeManager()
+
+
+def apply_theme(theme_id: str) -> None:
+    """Make `theme_id` (a key in theme_presets.THEMES) the active theme.
+
+    Safe to call before a QApplication exists (main.py does, on startup) —
+    the stylesheet/repaint steps are skipped in that case since there's
+    nothing to repaint yet.
+    """
+    theme = THEMES.get(theme_id) or THEMES[DEFAULT_THEME_ID]
+    theme_manager._current_id = theme.id
+
+    ABYSS.setNamedColor(theme.abyss)
+    CANVAS.setNamedColor(theme.canvas)
+    RAISED.setNamedColor(theme.raised)
+    HAIRLINE.setNamedColor(theme.hairline)
+    PANEL.setNamedColor(theme.panel)
+    BONE.setNamedColor(theme.bone)
+    SMOKE.setNamedColor(theme.smoke)
+    ION.setNamedColor(theme.ion)
+    PLASMA.setNamedColor(theme.plasma)
+    ACID.setNamedColor(theme.acid)
+    GEL.setNamedColor(theme.gel)
+    SHEEN.setNamedColor(theme.sheen)
+    ANCHOR.setNamedColor(theme.anchor)
+    ONION_BEFORE.setNamedColor(theme.resolved_onion_before())
+    ONION_AFTER.setNamedColor(theme.resolved_onion_after())
+    TEXT.setNamedColor(theme.text)
+    TEXT_MUTED.setNamedColor(theme.text_muted)
+    TEXT_DISABLED.setNamedColor(theme.text_disabled)
+
+    global TEXT_HEX, TEXT_MUTED_HEX, TEXT_DISABLED_HEX
+    global ABYSS_HEX, CANVAS_HEX, PANEL_HEX, RAISED_HEX, HAIRLINE_HEX
+    global ION_HEX, PLASMA_HEX, ACID_HEX, GEL_HEX, SHEEN_HEX
+    TEXT_HEX = theme.text
+    TEXT_MUTED_HEX = theme.text_muted
+    TEXT_DISABLED_HEX = theme.text_disabled
+    ABYSS_HEX = theme.abyss
+    CANVAS_HEX = theme.canvas
+    PANEL_HEX = theme.panel
+    RAISED_HEX = theme.raised
+    HAIRLINE_HEX = theme.hairline
+    ION_HEX = theme.ion
+    PLASMA_HEX = theme.plasma
+    ACID_HEX = theme.acid
+    GEL_HEX = theme.gel
+    SHEEN_HEX = theme.sheen
+
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    if app is not None:
+        app.setStyleSheet(app_stylesheet())
+        for widget in app.allWidgets():
+            widget.update()
+    theme_manager.theme_changed.emit(theme.id)
 
 
 def app_stylesheet() -> str:
@@ -65,6 +166,9 @@ def app_stylesheet() -> str:
         background-color: {PANEL_HEX};
         color: {TEXT_HEX};
         font-size: 13px;
+    }}
+    QWidget:disabled {{
+        color: {TEXT_DISABLED_HEX};
     }}
     QMainWindow, QDialog {{
         background-color: {ABYSS_HEX};
@@ -169,7 +273,7 @@ def app_stylesheet() -> str:
         color: {PLASMA_HEX};
     }}
     QPushButton:disabled {{
-        color: {TEXT_MUTED_HEX};
+        color: {TEXT_DISABLED_HEX};
         border-color: {HAIRLINE_HEX};
     }}
     QCheckBox {{
@@ -266,3 +370,9 @@ def app_stylesheet() -> str:
         color: {TEXT_HEX};
     }}
     """
+
+
+# Populate every QColor/hex above with the default theme's values immediately
+# on import, so anything that imports e.g. `ABYSS` before main() explicitly
+# calls apply_theme() still gets real colors instead of QColor()'s black.
+apply_theme(DEFAULT_THEME_ID)

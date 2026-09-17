@@ -240,6 +240,8 @@ class EditorWindow(QMainWindow):
         file_menu.addSeparator()
         self._add_action(file_menu, "Export WebP…", self.export_webp_dialog)
         self._add_action(file_menu, "Export MP4…", self.export_mp4_dialog)
+        file_menu.addSeparator()
+        self._add_action(file_menu, "Settings…", self.open_settings_dialog)
 
         edit_menu = menubar.addMenu("Edit")
         self.undo_action = self._add_action(edit_menu, "Undo", self.undo)
@@ -707,6 +709,12 @@ class EditorWindow(QMainWindow):
         self._sync_tree_selection()
         self._sync_selection_ui()
         self.statusBar().showMessage("Ungrouped")
+
+    def open_settings_dialog(self) -> None:
+        from .settings_dialog import SettingsDialog
+
+        dialog = SettingsDialog(self)
+        dialog.exec()
 
     def save_rig_dialog(self) -> None:
         bone_ids = list(self.selection.bone_ids)
