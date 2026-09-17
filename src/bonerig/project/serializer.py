@@ -2,7 +2,7 @@ from __future__ import annotations
 import json
 import shutil
 from pathlib import Path
-from ..model import Animation, Bone, BoneGroup, ImageLayer, Limb, Motion, Pivot, Skeleton
+from ..model import Animation, Bone, BoneGroup, EaseCurve, ImageLayer, Limb, Motion, Pivot, Skeleton
 from .project import Project
 
 _PIVOT_FIELDS = {"x", "y", "id", "pinned_to", "elasticity", "on_bone", "on_bone_t"}
@@ -80,6 +80,7 @@ def _animation_dict(anim: Animation) -> dict:
             str(frame): {pid: list(xy) for pid, xy in pose.items()}
             for frame, pose in anim.poses.items()
         },
+        "easing": anim.easing.to_dict(),
     }
 
 
@@ -102,6 +103,7 @@ def _load_animation(raw: dict | None) -> Animation:
         fps=float(raw.get("fps", 12.0)),
         poses=poses,
         rest_pose=rest,
+        easing=EaseCurve.from_dict(raw.get("easing")),
     )
 
 

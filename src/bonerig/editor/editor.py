@@ -20,6 +20,7 @@ from .timeline import TimelineWidget
 from .tool_palette import ToolPalette
 from .tools import Tool
 from ..model import (
+    EaseCurve,
     Limb,
     Skeleton,
     apply_pose,
@@ -52,6 +53,12 @@ class EditorWindow(QMainWindow):
         # canvas/UI lock that's active while a pair is pending.
         self._solve_pending_start: int | None = None
         self._posing_locked = False
+        # Scratch pacing curve for whichever Solve is currently pending —
+        # reset fresh on every _mark_solve_start, discarded (never saved)
+        # once that Solve fires or is canceled. The persistent, saved curve
+        # lives on the model instead: self.project.animation.easing.
+        self._solve_scoped_easing = EaseCurve()
+        self._ease_mode = "global"  # "global" or "scoped" — which curve the timeline is showing
         # Mount start marking (see _on_canvas_pivot_right_click) — which
         # detached limb, if any, is waiting for a host pivot to be picked.
         self._pending_mount_limb_id: str | None = None
@@ -457,6 +464,8 @@ class EditorWindow(QMainWindow):
         self.timeline.frames_remove_requested.connect(self._remove_frame_range)
         self.timeline.onion_skin_toggled.connect(self._onion_skin_toggled)
         self.timeline.onion_range_changed.connect(self._onion_range_changed)
+        self.timeline.ease_mode_toggled.connect(self._ease_mode_toggled)
+        self.timeline.ease_markers_changed.connect(self._ease_markers_changed)
         layout.addWidget(self.timeline)
         self._anim_frame = 0
         self._play_timer = None
@@ -483,6 +492,12 @@ class EditorWindow(QMainWindow):
         spawn_child.setShortcut("Shift+S")
         spawn_child.triggered.connect(self.spawn_child_bone)
         self.addAction(spawn_child)
+        solve_action = QAction(self)
+        solve_action.setShortcut("S")
+        solve_action.triggered.connect(self._solve_shortcut)
+        self.addAction(solve_action)
+        # Not added to _lockable_actions on purpose: it needs to keep working
+        # while a Solve is pending (that's how you mark the end / cancel).
         # These bypass the toolbar, so they need to be locked explicitly too.
         self._lockable_actions.extend([save, open_action, spawn_child])
 
@@ -1585,6 +1600,9 @@ class EditorWindow(QMainWindow):
             self._anim_frame,
             set(anim.set_frames()),
             pending=pending,
+            ease_markers=dict(self._active_easing_curve().markers),
+            ease_mode=self._ease_mode,
+            scoped_available=self._posing_locked,
         )
 
     def _on_timeline_frame(self, frame: int) -> None:
@@ -1600,6 +1618,19 @@ class EditorWindow(QMainWindow):
 
     def _onion_range_changed(self, value: int) -> None:
         self.canvas.set_onion_skin(self.timeline.onion_btn.isChecked(), value)
+
+    def _active_easing_curve(self) -> EaseCurve:
+        """Whichever curve the timeline is currently showing/editing."""
+        return self._solve_scoped_easing if self._ease_mode == "scoped" else self.project.animation.easing
+
+    def _ease_mode_toggled(self, mode: str) -> None:
+        if mode == "scoped" and not self._posing_locked:
+            return  # button should already be disabled, but don't allow it anyway
+        self._ease_mode = mode
+        self._refresh_timeline()
+
+    def _ease_markers_changed(self, markers: dict) -> None:
+        self._active_easing_curve().markers = {int(f): float(v) for f, v in markers.items()}
 
     def _apply_anim_frame(self, frame: int) -> None:
         anim = self.project.animation
@@ -1699,6 +1730,30 @@ class EditorWindow(QMainWindow):
     # right-click on both ends removes the guess entirely, including for
     # the fix-a-middle-frame case, which is just this gesture done twice.
 
+    def _solve_shortcut(self) -> None:
+        """Keyboard equivalent of right-clicking the current playhead frame:
+        marks it Solve start, or Solve end / cancel if a start is already
+        pending — same rules as _on_timeline_right_click, just aimed at
+        wherever the playhead already is instead of requiring a click."""
+        if self.mode.name != "Animate":
+            return
+        frame = self._anim_frame
+        anim = self.project.animation
+        if self._solve_pending_start is None:
+            if anim.is_set(frame):
+                self._mark_solve_start(frame)
+            else:
+                self.statusBar().showMessage(f"Frame {frame} must be set before it can start a Solve.")
+            return
+        start = self._solve_pending_start
+        if frame == start:
+            self._cancel_posing()
+            return
+        if anim.is_set(frame):
+            self._mark_solve_end(frame)
+        else:
+            self.statusBar().showMessage(f"Frame {frame} must be set before it can end a Solve.")
+
     def _on_timeline_right_click(self, frame: int, global_pos) -> None:
         if self.mode.name != "Animate":
             return
@@ -1730,6 +1785,10 @@ class EditorWindow(QMainWindow):
     def _mark_solve_start(self, frame: int) -> None:
         # Frame becomes transiently "Posed" until Solve completes or is canceled.
         self._solve_pending_start = frame
+        # Fresh scratch curve for this pending Solve — any markers left over
+        # from a previous one are scoped to that call, not this one.
+        self._solve_scoped_easing = EaseCurve()
+        self._ease_mode = "global"
         self._set_posing_locked(
             True,
             f"Posed: frame {frame} (Solve start) — right-click another Set frame to end, or Cancel Solve.",
@@ -1751,7 +1810,20 @@ class EditorWindow(QMainWindow):
             self.statusBar().showMessage("Solve needs two distinct set frames.")
             return
         self.push_undo()
-        filled = solve_segment(self.project.skeleton, pose_a, pose_b, a, b)
+        # A scoped curve (markers set while this Solve was pending) wins over
+        # the persistent global one for this call; either needs at least two
+        # markers to actually reshape anything — solve_segment/EaseCurve
+        # already fall back to plain linear otherwise, but resolving it here
+        # keeps that fallback visible rather than silently passing an
+        # effectively-empty curve.
+        scoped, global_curve = self._solve_scoped_easing, anim.easing
+        if len(scoped.markers) >= 2:
+            easing = scoped
+        elif len(global_curve.markers) >= 2:
+            easing = global_curve
+        else:
+            easing = None
+        filled = solve_segment(self.project.skeleton, pose_a, pose_b, a, b, easing=easing)
         for f, pose in filled.items():
             anim.set_pose(f, pose)
         self._anim_frame = b
@@ -1771,6 +1843,10 @@ class EditorWindow(QMainWindow):
         context while a Solve start/end pair is pending. Pan, zoom, and
         timeline scrubbing stay available — they can't touch frame data."""
         self._posing_locked = locked
+        if not locked:
+            # "This Solve" stops being meaningful once nothing is pending —
+            # drop back to showing the persistent global curve.
+            self._ease_mode = "global"
         self.canvas.posing_locked = locked
         for action in self._lockable_actions:
             action.setEnabled(not locked)

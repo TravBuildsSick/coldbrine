@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from .local_frame import local_to_world, mount_frame, world_to_local
+from .ease_curve import EaseCurve
 
 if TYPE_CHECKING:
     from .limb import Limb, Motion
@@ -68,6 +69,11 @@ class Animation:
     # Rest pose captured when entering Animate mode / when the rig is built.
     # Used as the baseline when scrubbing to an empty frame before any poses exist.
     rest_pose: Pose = field(default_factory=dict)
+    # Persistent, project-wide pacing curve — every Solve call samples
+    # whichever part of this falls in its own [a, b] range, unless overridden
+    # by a scoped curve for that one call (see EditorWindow._solve_scoped_easing,
+    # which is intentionally NOT stored here since it's per-Solve scratch data).
+    easing: EaseCurve = field(default_factory=EaseCurve)
 
     def is_posed(self, frame: int) -> bool:
         """Legacy name — same as is_set (committed pose data on the frame)."""
@@ -140,12 +146,14 @@ def solve_segment(
     pose_b: Pose,
     frame_a: int,
     frame_b: int,
+    easing: EaseCurve | None = None,
 ) -> dict[int, Pose]:
     """Solve between two posed frames and return poses for every frame in [A, B].
 
     1. Identify changed pivots between A and B.
-    2. Linearly distribute each changed pivot's delta across frames strictly
-       between A and B (and include A and B themselves).
+    2. Distribute each changed pivot's delta across frames strictly between A
+       and B (and include A and B themselves) — evenly by default, or paced
+       by `easing` if one is given (see EaseCurve.progress_at).
     3. At each frame, set interpolated positions for changed pivots as held
        anchors, run the elastic solver so the rest of the rig settles, then
        capture the resulting pose.
@@ -171,7 +179,7 @@ def solve_segment(
         return result
 
     for f in range(frame_a + 1, frame_b):
-        t = (f - frame_a) / n_steps  # 0..1 exclusive of endpoints conceptually
+        t = easing.progress_at(frame_a, frame_b, f) if easing is not None else (f - frame_a) / n_steps
         # Build target positions for changed pivots via linear blend.
         targets: dict[str, tuple[float, float]] = {}
         for pid in changed:

@@ -263,6 +263,163 @@ class TimelineBar(QWidget):
         super().keyPressEvent(event)
 
 
+class EaseCurveBar(QWidget):
+    """A small Kdenlive-style keyframe strip: click empty space to drop a
+    marker (value from vertical position, frame from horizontal), drag an
+    existing one to reposition it, right-click one to delete it. The value
+    (0..100, top = 100) ramps linearly between consecutive markers — see
+    model.EaseCurve, which this only displays/edits; it holds no curve data
+    of its own beyond what's handed to it via set_markers.
+
+    Shares the same per-frame pixel width as TimelineBar (set_zoom /
+    set_frame_count) so the two stay aligned inside synced-scroll
+    QScrollAreas — see TimelineWidget.
+    """
+
+    markers_changed = Signal(object)
+    # object, not dict — PySide6 marshals Signal(dict) through QVariantMap,
+    # which only supports string keys; our frame numbers are ints, so a
+    # plain Signal(dict) silently delivers {} instead of raising. Signal(object)
+    # passes the Python dict through untouched.
+
+    PAD_TOP = 8.0
+    PAD_BOTTOM = 8.0
+    HIT_RADIUS = 9.0
+    MARKER_R = 4.5
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(46)
+        self._frame_count = 24
+        self._px_per_frame = DEFAULT_PX_PER_FRAME
+        self._markers: dict[int, float] = {}
+        self._accent = QColor(ION)
+        self._dragging_frame: int | None = None
+        self._apply_width()
+
+    def _apply_width(self) -> None:
+        self.setFixedWidth(max(1, int(self._frame_count * self._px_per_frame)))
+
+    def set_frame_count(self, frame_count: int) -> None:
+        self._frame_count = max(1, frame_count)
+        self._apply_width()
+        self.update()
+
+    def set_zoom(self, px_per_frame: float) -> None:
+        self._px_per_frame = max(MIN_PX_PER_FRAME, min(MAX_PX_PER_FRAME, px_per_frame))
+        self._apply_width()
+        self.update()
+
+    def zoom(self) -> float:
+        return self._px_per_frame
+
+    def set_accent(self, color: QColor) -> None:
+        self._accent = QColor(color)
+        self.update()
+
+    def set_markers(self, markers: dict[int, float]) -> None:
+        self._markers = dict(markers)
+        self._dragging_frame = None
+        self.update()
+
+    def _frame_x(self, frame: int) -> float:
+        return frame * self._px_per_frame + self._px_per_frame / 2
+
+    def _value_y(self, value: float) -> float:
+        h = self.height() - self.PAD_TOP - self.PAD_BOTTOM
+        return self.PAD_TOP + (100.0 - value) / 100.0 * h
+
+    def _frame_at(self, x: float) -> int:
+        frame = int(x / self._px_per_frame)
+        return max(0, min(frame, self._frame_count - 1))
+
+    def _value_at(self, y: float) -> float:
+        h = self.height() - self.PAD_TOP - self.PAD_BOTTOM
+        if h <= 0:
+            return 0.0
+        value = 100.0 * (1.0 - (y - self.PAD_TOP) / h)
+        return max(0.0, min(100.0, value))
+
+    def _marker_near(self, pos: QPointF) -> int | None:
+        best, best_dist = None, self.HIT_RADIUS
+        for frame, value in self._markers.items():
+            dx = pos.x() - self._frame_x(frame)
+            dy = pos.y() - self._value_y(value)
+            dist = (dx * dx + dy * dy) ** 0.5
+            if dist <= best_dist:
+                best, best_dist = frame, dist
+        return best
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        p.fillRect(0, 0, w, h, ABYSS)
+        # Faint reference lines at 0/50/100 so the value axis reads at a glance.
+        p.setPen(QPen(HAIRLINE))
+        for value in (0.0, 50.0, 100.0):
+            y = self._value_y(value)
+            p.drawLine(QPointF(0, y), QPointF(w, y))
+
+        frames = sorted(self._markers)
+        if frames:
+            path = QPainterPath()
+            path.moveTo(0, self._value_y(self._markers[frames[0]]))
+            for f in frames:
+                path.lineTo(self._frame_x(f), self._value_y(self._markers[f]))
+            path.lineTo(w, self._value_y(self._markers[frames[-1]]))
+            pen = QPen(self._accent)
+            pen.setWidthF(2.0)
+            p.setPen(pen)
+            p.drawPath(path)
+            for f in frames:
+                center = QPointF(self._frame_x(f), self._value_y(self._markers[f]))
+                p.setBrush(self._accent)
+                p.setPen(QPen(ABYSS))
+                p.drawEllipse(center, self.MARKER_R, self.MARKER_R)
+        else:
+            p.setPen(QPen(TEXT_MUTED))
+            p.drawText(self.rect(), Qt.AlignCenter, "Click to add a pacing marker")
+        p.end()
+
+    def mousePressEvent(self, event) -> None:
+        pos = event.position()
+        if event.button() == Qt.RightButton:
+            hit = self._marker_near(pos)
+            if hit is not None:
+                del self._markers[hit]
+                self.update()
+                self.markers_changed.emit(dict(self._markers))
+            return
+        if event.button() != Qt.LeftButton:
+            return
+        hit = self._marker_near(pos)
+        if hit is None:
+            frame = self._frame_at(pos.x())
+            value = self._value_at(pos.y())
+            self._markers[frame] = value
+            hit = frame
+        self._dragging_frame = hit
+        self.update()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._dragging_frame is None:
+            return
+        pos = event.position()
+        new_frame = self._frame_at(pos.x())
+        new_value = self._value_at(pos.y())
+        if new_frame != self._dragging_frame:
+            self._markers.pop(self._dragging_frame, None)
+            self._dragging_frame = new_frame
+        self._markers[new_frame] = new_value
+        self.update()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._dragging_frame is not None:
+            self._dragging_frame = None
+            self.markers_changed.emit(dict(self._markers))
+
+
 class TimelineWidget(QWidget):
     """Bottom timeline: scrubber, posed markers, mark/clear pose, playback.
 
@@ -283,6 +440,8 @@ class TimelineWidget(QWidget):
     frames_remove_requested = Signal(int, int)
     onion_skin_toggled = Signal(bool)
     onion_range_changed = Signal(int)
+    ease_mode_toggled = Signal(str)  # "global" or "scoped"
+    ease_markers_changed = Signal(object)  # dict[int, float] — see EaseCurveBar.markers_changed
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -314,6 +473,52 @@ class TimelineWidget(QWidget):
         self.range_label.setStyleSheet(f"color: {PLASMA_HEX};")
         self.range_label.setVisible(False)
         root.addWidget(self.range_label)
+
+        # -- Ease curve strip: Solve's pacing, Kdenlive-keyframe style ------
+        # A second synced-scroll strip under the main bar. "Global" edits the
+        # persistent, project-wide curve (Animation.easing); "This Solve"
+        # edits a scratch curve that only exists for the currently-pending
+        # Solve call and is discarded once it fires or is canceled — see
+        # EditorWindow._solve_scoped_easing. Only one is ever displayed/
+        # edited at a time; the toggle buttons pick which.
+        ease_row = QHBoxLayout()
+        self.ease_global_btn = QPushButton("Global")
+        self.ease_global_btn.setCheckable(True)
+        self.ease_global_btn.setChecked(True)
+        self.ease_global_btn.setToolTip("Edit the persistent pacing curve used by every Solve.")
+        self.ease_global_btn.clicked.connect(lambda: self._set_ease_mode("global"))
+        self.ease_scoped_btn = QPushButton("This Solve")
+        self.ease_scoped_btn.setCheckable(True)
+        self.ease_scoped_btn.setEnabled(False)
+        self.ease_scoped_btn.setToolTip(
+            "Edit a one-off pacing curve for just the Solve that's currently pending. "
+            "Only available while a Solve start/end pair is pending."
+        )
+        self.ease_scoped_btn.clicked.connect(lambda: self._set_ease_mode("scoped"))
+        self.ease_clear_btn = QPushButton("Clear curve")
+        self.ease_clear_btn.setToolTip("Remove every marker from whichever curve is shown above.")
+        self.ease_clear_btn.clicked.connect(self._clear_ease_curve)
+        ease_row.addWidget(QLabel("Ease:"))
+        ease_row.addWidget(self.ease_global_btn)
+        ease_row.addWidget(self.ease_scoped_btn)
+        ease_row.addWidget(self.ease_clear_btn)
+        ease_row.addStretch()
+        root.addLayout(ease_row)
+
+        self.ease_bar = EaseCurveBar()
+        self.ease_bar.markers_changed.connect(self.ease_markers_changed.emit)
+        self.ease_scroll = QScrollArea()
+        self.ease_scroll.setWidget(self.ease_bar)
+        self.ease_scroll.setWidgetResizable(False)
+        self.ease_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.ease_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.ease_scroll.setFixedHeight(54)
+        root.addWidget(self.ease_scroll)
+        # Keep the two strips scrolled together — they share the same frame
+        # axis, so scrubbing/zooming one should carry the other along.
+        self._syncing_scroll = False
+        self.bar_scroll.horizontalScrollBar().valueChanged.connect(self._sync_ease_scroll)
+        self.ease_scroll.horizontalScrollBar().valueChanged.connect(self._sync_bar_scroll)
 
         row = QHBoxLayout()
         self.zoom_out_btn = QPushButton("−")
@@ -396,6 +601,7 @@ class TimelineWidget(QWidget):
         self._frame_count = 24
         self._set_frames: set[int] = set()
         self._pending: set[int] = set()
+        self._ease_mode = "global"
         self._block = False
 
     def set_state(
@@ -404,6 +610,9 @@ class TimelineWidget(QWidget):
         current: int,
         set_frames: set[int],
         pending: set[int] | None = None,
+        ease_markers: dict[int, float] | None = None,
+        ease_mode: str = "global",
+        scoped_available: bool = False,
     ) -> None:
         self._block = True
         self._frame_count = max(1, frame_count)
@@ -421,8 +630,40 @@ class TimelineWidget(QWidget):
         else:
             tag = "  (Unset)"
         self.frame_label.setText(f"Frame {self._current} / {self._frame_count - 1}{tag}")
+
+        self._ease_mode = ease_mode
+        self.ease_bar.set_frame_count(self._frame_count)
+        self.ease_bar.set_markers(ease_markers or {})
+        self.ease_bar.set_accent(QColor(PLASMA if ease_mode == "scoped" else ION))
+        self.ease_global_btn.setChecked(ease_mode == "global")
+        self.ease_scoped_btn.setChecked(ease_mode == "scoped")
+        self.ease_scoped_btn.setEnabled(scoped_available)
+
         self._scroll_to_current()
         self._block = False
+
+    def _set_ease_mode(self, mode: str) -> None:
+        if mode == self._ease_mode:
+            return
+        self.ease_mode_toggled.emit(mode)
+
+    def _clear_ease_curve(self) -> None:
+        self.ease_bar.set_markers({})
+        self.ease_markers_changed.emit({})
+
+    def _sync_ease_scroll(self, value: int) -> None:
+        if self._syncing_scroll:
+            return
+        self._syncing_scroll = True
+        self.ease_scroll.horizontalScrollBar().setValue(value)
+        self._syncing_scroll = False
+
+    def _sync_bar_scroll(self, value: int) -> None:
+        if self._syncing_scroll:
+            return
+        self._syncing_scroll = True
+        self.bar_scroll.horizontalScrollBar().setValue(value)
+        self._syncing_scroll = False
 
     def _scroll_to_current(self) -> None:
         """Keep the current frame visible when scrubbing/playing at a zoom
@@ -434,6 +675,7 @@ class TimelineWidget(QWidget):
 
     def _zoom_by(self, factor: float) -> None:
         self.bar.set_zoom(self.bar.zoom() * factor)
+        self.ease_bar.set_zoom(self.bar.zoom())
         self._scroll_to_current()
 
     def set_locked(self, locked: bool, pending_text: str = "") -> None:
