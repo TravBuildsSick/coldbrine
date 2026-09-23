@@ -18,6 +18,19 @@ Pillow's animated writer requires every frame to be the same pixel size,
 which a per-frame auto-crop can't guarantee for any animation with real
 movement (confirmed: two poses of the same rig auto-cropped to genuinely
 different pixel dimensions).
+
+Every visible (active) rig in the project is rendered, each frame resolved
+through `resolve_frame` — the same path playback uses — so attached rigs
+land where they appear in the editor. Hidden rigs are left out. The frame
+count and fps come from the active rig's timeline (the one the user sees);
+shorter rigs hold their last pose.
+
+A project frame border, when set, simply *is* the fixed camera box: it's
+passed in as `frame` and used in place of `_animation_bounds`, and the
+output is exactly that rectangle at 1 scene unit = 1 pixel (no padding). So
+the dashed guide on the canvas and the exported frame are one concept, not
+two unrelated "canvas sizes". Content outside the border is cropped, which
+is the point of setting one.
 """
 from __future__ import annotations
 
@@ -27,7 +40,7 @@ from typing import Callable
 from PySide6.QtCore import QPointF
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QTransform
 
-from ..model import Animation, Skeleton, apply_pose
+from ..model import Animation, Rig, Skeleton, resolve_frame
 
 ProgressCallback = Callable[[int, int], bool]
 Bounds = tuple[float, float, float, float]  # min_x, min_y, max_x, max_y
@@ -47,16 +60,21 @@ def _load_pixmap(path: str, cache: dict[str, QPixmap]) -> QPixmap:
     return pm
 
 
-def _pose_bounds(skeleton: Skeleton, pixmap_cache: dict[str, QPixmap]) -> Bounds | None:
+def _bound_images(skeletons: list[Skeleton]):
+    """(skeleton, image) for every bound image across the given skeletons."""
+    return [(sk, img) for sk in skeletons for img in sk.images.values() if img.bound]
+
+
+def _pose_bounds(skeletons: list[Skeleton], pixmap_cache: dict[str, QPixmap]) -> Bounds | None:
     """World-space bounds of every bound image's transformed pixmap corners,
-    for the skeleton's *current* pose. None if nothing bound/loadable."""
-    bound = [img for img in skeleton.images.values() if img.bound]
+    for the skeletons' *current* poses. None if nothing bound/loadable."""
+    bound = _bound_images(skeletons)
     if not bound:
         return None
     min_x = min_y = float("inf")
     max_x = max_y = float("-inf")
     found = False
-    for image in bound:
+    for skeleton, image in bound:
         pm = _load_pixmap(image.path, pixmap_cache)
         if pm.isNull():
             continue
@@ -75,19 +93,18 @@ def _pose_bounds(skeleton: Skeleton, pixmap_cache: dict[str, QPixmap]) -> Bounds
 
 
 def _animation_bounds(
-    skeleton: Skeleton,
+    rigs: list[Rig],
     animation: Animation,
     pixmap_cache: dict[str, QPixmap],
 ) -> Bounds | None:
     """Union of _pose_bounds across every frame of the animation — the one
     fixed camera box every frame gets rendered against."""
     n = animation.frame_count
+    skeletons = [r.skeleton for r in rigs]
     union: Bounds | None = None
     for f in range(n):
-        pose = animation.pose_for_display(f)
-        if pose:
-            apply_pose(skeleton, pose)
-        b = _pose_bounds(skeleton, pixmap_cache)
+        resolve_frame(rigs, f)
+        b = _pose_bounds(skeletons, pixmap_cache)
         if b is None:
             continue
         if union is None:
@@ -101,7 +118,7 @@ def _animation_bounds(
 
 
 def render_frame(
-    skeleton: Skeleton,
+    skeletons: list[Skeleton],
     size: tuple[int, int] | None = None,
     padding: int = 16,
     background: QColor | None = None,
@@ -120,7 +137,7 @@ def render_frame(
     the solid color is filled first (for MP4-friendly frames).
     """
     pixmap_cache = pixmap_cache if pixmap_cache is not None else {}
-    bound = [img for img in skeleton.images.values() if img.bound]
+    bound = _bound_images(skeletons)
 
     def _blank() -> QImage:
         w, h = size or (64, 64)
@@ -134,13 +151,13 @@ def render_frame(
     if bounds is not None:
         min_x, min_y, max_x, max_y = bounds
     else:
-        computed = _pose_bounds(skeleton, pixmap_cache)
+        computed = _pose_bounds(skeletons, pixmap_cache)
         if computed is None:
             return _blank()
         min_x, min_y, max_x, max_y = computed
 
     pixmaps = []
-    for image in sorted(bound, key=lambda i: i.z_index):
+    for skeleton, image in sorted(bound, key=lambda pair: pair[1].z_index):
         pm = _load_pixmap(image.path, pixmap_cache)
         if pm.isNull():
             continue
@@ -183,40 +200,52 @@ def render_frame(
 
 
 def _iter_rendered_frames(
-    skeleton: Skeleton,
+    rigs: list[Rig],
     animation: Animation,
     *,
     size: tuple[int, int] | None,
     padding: int,
     background: QColor | None,
     progress_callback: ProgressCallback | None,
+    frame: Bounds | None = None,
 ):
     """Yield a rendered QImage per timeline frame, holding the last real
     pose for empty frames the same way playback does (`Animation.pose_for_display`)
     — and using one fixed camera box for every frame (see module docstring).
     Raises ExportCancelled if progress_callback returns False."""
     pixmap_cache: dict[str, QPixmap] = {}
-    bounds = _animation_bounds(skeleton, animation, pixmap_cache)
+    rigs = [r for r in rigs if r.active]
+    bounds = frame if frame is not None else _animation_bounds(rigs, animation, pixmap_cache)
+    skeletons = [r.skeleton for r in rigs]
 
     n = animation.frame_count
     for f in range(n):
-        pose = animation.pose_for_display(f)
-        if pose:
-            apply_pose(skeleton, pose)
+        resolve_frame(rigs, f)
         yield render_frame(
-            skeleton, size=size, padding=padding, background=background,
+            skeletons, size=size, padding=padding, background=background,
             bounds=bounds, pixmap_cache=pixmap_cache,
         )
         if progress_callback is not None and not progress_callback(f + 1, n):
             raise ExportCancelled()
 
 
+def _frame_size(frame: Bounds, even: bool = False) -> tuple[int, int]:
+    """Pixel size of a frame border. `even` rounds up to even dimensions —
+    libx264 with yuv420p rejects odd widths/heights."""
+    w = max(1, round(frame[2] - frame[0]))
+    h = max(1, round(frame[3] - frame[1]))
+    if even:
+        w, h = w + w % 2, h + h % 2
+    return w, h
+
+
 def export_transparent_webp(
-    skeleton: Skeleton,
+    rigs: list[Rig],
     animation: Animation,
     path: Path,
     padding: int = 16,
     progress_callback: ProgressCallback | None = None,
+    frame: Bounds | None = None,
 ) -> int:
     """Write a single animated WebP with a transparent background.
 
@@ -240,8 +269,10 @@ def export_transparent_webp(
     pil_frames = []
     try:
         for qimg in _iter_rendered_frames(
-            skeleton, animation, size=None, padding=padding, background=None,
-            progress_callback=progress_callback,
+            rigs, animation,
+            size=_frame_size(frame) if frame else None,
+            padding=0 if frame else padding, background=None,
+            progress_callback=progress_callback, frame=frame,
         ):
             # QImage has no direct "give me PIL-compatible bytes" — round-trip
             # through a QBuffer (a real QIODevice). A raw io.BytesIO is NOT
@@ -277,13 +308,14 @@ def export_transparent_webp(
 
 
 def export_video_mp4(
-    skeleton: Skeleton,
+    rigs: list[Rig],
     animation: Animation,
     path: Path,
     background: str = "black",
     size: tuple[int, int] | None = (1280, 720),
     padding: int = 16,
     progress_callback: ProgressCallback | None = None,
+    frame: Bounds | None = None,
 ) -> int:
     """Export MP4 via ffmpeg. `background` is 'black' or 'green'.
 
@@ -307,14 +339,16 @@ def export_video_mp4(
 
     path = Path(path)
     bg = QColor(0, 255, 0) if background == "green" else QColor(0, 0, 0)
+    if frame is not None:
+        size, padding = _frame_size(frame, even=True), 0
 
     with tempfile.TemporaryDirectory(prefix="bonerig_export_") as tmp:
         tmp_path = Path(tmp)
         n = 0
         try:
             for f, img in enumerate(_iter_rendered_frames(
-                skeleton, animation, size=size, padding=padding, background=bg,
-                progress_callback=progress_callback,
+                rigs, animation, size=size, padding=padding, background=bg,
+                progress_callback=progress_callback, frame=frame,
             )):
                 img.save(str(tmp_path / f"frame_{f:04d}.png"), "PNG")
                 n = f + 1

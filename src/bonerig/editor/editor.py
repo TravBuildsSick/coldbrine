@@ -1,16 +1,15 @@
 from __future__ import annotations
 import copy
+import dataclasses
 from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QCursor, QKeySequence
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFileDialog, QFormLayout, QGroupBox,
-    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressDialog, QPushButton,
+    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
+    QProgressDialog, QPushButton,
     QDoubleSpinBox, QCheckBox, QSpinBox, QSplitter, QTreeWidget, QTreeWidgetItem, QTreeWidgetItemIterator,
     QVBoxLayout, QWidget)
-from ..theme import (
-    ABYSS_HEX, ACID_HEX, CANVAS_HEX, HAIRLINE_HEX, ION_HEX, PANEL_HEX, PLASMA_HEX,
-    RAISED_HEX, TEXT_HEX, TEXT_MUTED_HEX,
-)
+from .. import theme as theme_mod
 from .animate_mode import AnimateMode
 from .edit_mode import EditMode
 from .hover_card import HoverCard
@@ -20,17 +19,21 @@ from .timeline import TimelineWidget
 from .tool_palette import ToolPalette
 from .tools import Tool
 from ..model import (
+    Attachment,
     EaseCurve,
     Limb,
+    Rig,
     Skeleton,
-    apply_pose,
     capture_motion,
     capture_pose,
     insert_motion,
+    resolve_frame,
     solve_segment,
 )
 from ..project.project import Project
+from ..project.project import FrameBorder
 from ..project.recent import add_recent
+from ..project.settings import get_show_frame_border, set_show_frame_border
 from ..project.serializer import load_limb, load_project, load_rig, save_limb, save_project, save_rig
 from ..viewport.canvas import RigCanvas
 
@@ -47,7 +50,8 @@ class EditorWindow(QMainWindow):
         self.selection = Selection()
         self.mode = EditMode()
         self.tool = Tool.SELECT
-        self._undo_stack: list[Skeleton] = []
+        # Each entry: (rig id -> Rig snapshot, active rig id). See push_undo.
+        self._undo_stack: list[tuple[dict[str, Rig], str]] = []
         self._undo_tag: str | None = None
         # Solve start/end marking (see _on_timeline_right_click) and the
         # canvas/UI lock that's active while a pair is pending.
@@ -62,6 +66,10 @@ class EditorWindow(QMainWindow):
         # Mount start marking (see _on_canvas_pivot_right_click) — which
         # detached limb, if any, is waiting for a host pivot to be picked.
         self._pending_mount_limb_id: str | None = None
+        # Second half of a Fuse pair: a pivot on a *non-active* rig, marked
+        # by Ctrl-click (see RigCanvas.mousePressEvent). The first half is
+        # the one selected pivot on the active rig, which becomes the host.
+        self.fuse_partner: str | None = None
         # Every QAction that can modify the rig/canvas or leave Animate
         # context — disabled as a group while a Solve pair is pending.
         self._lockable_actions: list[QAction] = []
@@ -73,26 +81,26 @@ class EditorWindow(QMainWindow):
         label.setProperty("section", "true")
         return label
 
-    def _build_ui(self) -> None:
-        self.setStyleSheet(f"""
+    def _theme_stylesheet(self) -> str:
+        return f"""
             QMainWindow, QWidget {{
-                background: {ABYSS_HEX};
-                color: {TEXT_HEX};
+                background: {theme_mod.ABYSS_HEX};
+                color: {theme_mod.TEXT_HEX};
             }}
             QLabel {{
-                color: {TEXT_HEX};
+                color: {theme_mod.TEXT_HEX};
                 background: transparent;
             }}
             QLabel[section="true"] {{
-                color: {TEXT_MUTED_HEX};
+                color: {theme_mod.TEXT_MUTED_HEX};
                 font-weight: 700;
                 letter-spacing: 1px;
                 padding: 6px 2px 2px 2px;
             }}
             QTreeWidget {{
-                background: {PANEL_HEX};
-                color: {TEXT_HEX};
-                border: 1px solid {HAIRLINE_HEX};
+                background: {theme_mod.PANEL_HEX};
+                color: {theme_mod.TEXT_HEX};
+                border: 1px solid {theme_mod.HAIRLINE_HEX};
                 border-radius: 6px;
                 padding: 4px;
                 outline: none;
@@ -102,15 +110,15 @@ class EditorWindow(QMainWindow):
                 border-radius: 4px;
             }}
             QTreeWidget::item:hover {{
-                background: {RAISED_HEX};
+                background: {theme_mod.RAISED_HEX};
             }}
             QTreeWidget::item:selected {{
-                background: {PLASMA_HEX};
-                color: {ABYSS_HEX};
+                background: {theme_mod.PLASMA_HEX};
+                color: {theme_mod.ABYSS_HEX};
             }}
             QGroupBox {{
-                background: {PANEL_HEX};
-                border: 1px solid {HAIRLINE_HEX};
+                background: {theme_mod.PANEL_HEX};
+                border: 1px solid {theme_mod.HAIRLINE_HEX};
                 border-radius: 8px;
                 margin-top: 14px;
                 padding: 10px 8px 8px 8px;
@@ -121,105 +129,109 @@ class EditorWindow(QMainWindow):
                 left: 10px;
                 top: 2px;
                 padding: 0 4px;
-                color: {ION_HEX};
+                color: {theme_mod.ION_HEX};
             }}
             QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
-                background: {RAISED_HEX};
-                color: {TEXT_HEX};
-                border: 1px solid {HAIRLINE_HEX};
+                background: {theme_mod.RAISED_HEX};
+                color: {theme_mod.TEXT_HEX};
+                border: 1px solid {theme_mod.HAIRLINE_HEX};
                 border-radius: 5px;
                 padding: 3px 6px;
-                selection-background-color: {PLASMA_HEX};
+                selection-background-color: {theme_mod.PLASMA_HEX};
             }}
             QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{
-                border: 1px solid {PLASMA_HEX};
+                border: 1px solid {theme_mod.PLASMA_HEX};
             }}
             QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {{
-                color: {TEXT_MUTED_HEX};
+                color: {theme_mod.TEXT_MUTED_HEX};
             }}
             QComboBox QAbstractItemView {{
-                background: {PANEL_HEX};
-                color: {TEXT_HEX};
-                selection-background-color: {PLASMA_HEX};
-                selection-color: {ABYSS_HEX};
-                border: 1px solid {HAIRLINE_HEX};
+                background: {theme_mod.PANEL_HEX};
+                color: {theme_mod.TEXT_HEX};
+                selection-background-color: {theme_mod.PLASMA_HEX};
+                selection-color: {theme_mod.ABYSS_HEX};
+                border: 1px solid {theme_mod.HAIRLINE_HEX};
             }}
             QPushButton {{
-                background: {RAISED_HEX};
-                color: {TEXT_HEX};
-                border: 1px solid {HAIRLINE_HEX};
+                background: {theme_mod.RAISED_HEX};
+                color: {theme_mod.TEXT_HEX};
+                border: 1px solid {theme_mod.HAIRLINE_HEX};
                 border-radius: 6px;
                 padding: 5px 12px;
             }}
             QPushButton:hover {{
-                border: 1px solid {PLASMA_HEX};
+                border: 1px solid {theme_mod.PLASMA_HEX};
             }}
             QPushButton:pressed {{
-                background: {HAIRLINE_HEX};
+                background: {theme_mod.HAIRLINE_HEX};
             }}
             QPushButton:disabled {{
-                color: {TEXT_MUTED_HEX};
-                border: 1px solid {HAIRLINE_HEX};
+                color: {theme_mod.TEXT_MUTED_HEX};
+                border: 1px solid {theme_mod.HAIRLINE_HEX};
             }}
             QPushButton:checked {{
-                background: {ACID_HEX};
-                color: {ABYSS_HEX};
-                border: 1px solid {ACID_HEX};
+                background: {theme_mod.ACID_HEX};
+                color: {theme_mod.ABYSS_HEX};
+                border: 1px solid {theme_mod.ACID_HEX};
                 font-weight: 700;
             }}
             QCheckBox {{
-                color: {TEXT_HEX};
+                color: {theme_mod.TEXT_HEX};
                 spacing: 6px;
             }}
             QCheckBox::indicator {{
                 width: 14px;
                 height: 14px;
                 border-radius: 3px;
-                border: 1px solid {HAIRLINE_HEX};
-                background: {RAISED_HEX};
+                border: 1px solid {theme_mod.HAIRLINE_HEX};
+                background: {theme_mod.RAISED_HEX};
             }}
             QCheckBox::indicator:checked {{
-                background: {PLASMA_HEX};
-                border: 1px solid {PLASMA_HEX};
+                background: {theme_mod.PLASMA_HEX};
+                border: 1px solid {theme_mod.PLASMA_HEX};
             }}
             QSplitter::handle {{
-                background: {HAIRLINE_HEX};
+                background: {theme_mod.HAIRLINE_HEX};
             }}
             QStatusBar {{
-                background: {PANEL_HEX};
-                color: {TEXT_MUTED_HEX};
-                border-top: 1px solid {HAIRLINE_HEX};
+                background: {theme_mod.PANEL_HEX};
+                color: {theme_mod.TEXT_MUTED_HEX};
+                border-top: 1px solid {theme_mod.HAIRLINE_HEX};
             }}
             QScrollBar:vertical, QScrollBar:horizontal {{
-                background: {PANEL_HEX};
+                background: {theme_mod.PANEL_HEX};
                 border: none;
                 margin: 0;
             }}
             QScrollBar::handle {{
-                background: {HAIRLINE_HEX};
+                background: {theme_mod.HAIRLINE_HEX};
                 border-radius: 4px;
             }}
             QScrollBar::handle:hover {{
-                background: {RAISED_HEX};
+                background: {theme_mod.RAISED_HEX};
             }}
             QScrollBar::add-line, QScrollBar::sub-line {{
                 width: 0; height: 0; border: none; background: none;
             }}
             QMenu {{
-                background: {PANEL_HEX};
-                color: {TEXT_HEX};
-                border: 1px solid {HAIRLINE_HEX};
+                background: {theme_mod.PANEL_HEX};
+                color: {theme_mod.TEXT_HEX};
+                border: 1px solid {theme_mod.HAIRLINE_HEX};
             }}
             QMenu::item:selected {{
-                background: {PLASMA_HEX};
-                color: {ABYSS_HEX};
+                background: {theme_mod.PLASMA_HEX};
+                color: {theme_mod.ABYSS_HEX};
             }}
             QToolTip {{
-                background: {RAISED_HEX};
-                color: {TEXT_HEX};
-                border: 1px solid {HAIRLINE_HEX};
+                background: {theme_mod.RAISED_HEX};
+                color: {theme_mod.TEXT_HEX};
+                border: 1px solid {theme_mod.HAIRLINE_HEX};
             }}
-        """)
+        """
+
+    def _build_ui(self) -> None:
+        self.setStyleSheet(self._theme_stylesheet())
+        theme_mod.theme_manager.theme_changed.connect(self._on_theme_changed)
         root = QWidget()
         layout = QVBoxLayout(root)
         layout.setContentsMargins(6, 6, 6, 6)
@@ -235,19 +247,24 @@ class EditorWindow(QMainWindow):
         file_menu.addSeparator()
         self._add_action(file_menu, "Save Rig…", self.save_rig_dialog)
         self._add_action(file_menu, "Import Rig…", self.import_rig_dialog)
+        self._add_action(file_menu, "New Rig", self.new_rig)
+        self._add_action(file_menu, "Import Rig as New Rig…", self.import_rig_as_new_rig_dialog)
         self._add_action(file_menu, "Save Limb…", self.save_limb_dialog)
         self._add_action(file_menu, "Import Limb…", self.import_limb_dialog)
         file_menu.addSeparator()
         self._add_action(file_menu, "Export WebP…", self.export_webp_dialog)
         self._add_action(file_menu, "Export MP4…", self.export_mp4_dialog)
         file_menu.addSeparator()
-        self._add_action(file_menu, "Settings…", self.open_settings_dialog)
+        self._add_action(file_menu, "Quit", self.close).setShortcut(QKeySequence.Quit)
 
         edit_menu = menubar.addMenu("Edit")
         self.undo_action = self._add_action(edit_menu, "Undo", self.undo)
         self.undo_action.setShortcut(QKeySequence.Undo)
         self.duplicate_action = self._add_action(edit_menu, "Duplicate", self.duplicate_selected)
         self.duplicate_action.setShortcut("Ctrl+D")
+        edit_menu.addSeparator()
+        self._add_action(edit_menu, "Frame Border…", self.edit_frame_border)
+        self._add_action(edit_menu, "Settings…", self.open_settings_dialog)
         # Delete keeps its shortcut live at window scope — the button that
         # triggers it moved into the selection-context Actions box.
         self.delete_action = QAction("Delete", self)
@@ -265,6 +282,11 @@ class EditorWindow(QMainWindow):
         self.layers_view_action = self._add_action(view_menu, "Layers Panel", self._toggle_layers_panel)
         self.layers_view_action.setCheckable(True)
         self.layers_view_action.setChecked(True)
+        self.frame_border_view_action = self._add_action(view_menu, "Frame Border", self._toggle_frame_border)
+        self.frame_border_view_action.setCheckable(True)
+        self.frame_border_view_action.setChecked(get_show_frame_border())
+        view_menu.addSeparator()
+        self._add_action(view_menu, "Reload Window", self.reload_window).setShortcut("Ctrl+Shift+R")
 
         self.mode_toggle = ModeToggle()
         self.mode_toggle.toggled.connect(
@@ -286,6 +308,7 @@ class EditorWindow(QMainWindow):
         splitter.addWidget(self.layers_panel)
 
         self.canvas = RigCanvas(self)
+        self.canvas.show_frame_border = get_show_frame_border()
         self.canvas.pivot_right_clicked.connect(self._on_canvas_pivot_right_click)
         self.canvas.hovered_changed.connect(self._on_canvas_hovered)
         splitter.addWidget(self.canvas)
@@ -305,6 +328,30 @@ class EditorWindow(QMainWindow):
         right.setMinimumWidth(360)
         right.setMaximumWidth(360)
         right_layout = QVBoxLayout(right)
+        right_layout.addWidget(self._section_label("RIG"))
+        # Which rig is being edited, plus its Animate-mode attachment. The
+        # combo is the only way back to a rig with nothing clickable on the
+        # canvas yet (e.g. a freshly created, still-empty one).
+        self.rig_box = QGroupBox("Active rig")
+        rig_form = QFormLayout(self.rig_box)
+        # One row per rig: checkbox = visible (Rig.active), current row =
+        # the rig being edited.
+        self.rig_list = QListWidget()
+        self.rig_list.setMaximumHeight(110)
+        self.rig_list.currentRowChanged.connect(self._rig_row_changed)
+        self.rig_list.itemChanged.connect(self._rig_item_changed)
+        self.rig_delete_btn = QPushButton("Delete Rig")
+        self.rig_delete_btn.setToolTip("Permanently remove the selected rig (undoable)")
+        self.rig_delete_btn.clicked.connect(self.delete_rig)
+        self.rig_attach_label = QLabel("not attached")
+        self.rig_detach_btn = QPushButton("Detach from this frame")
+        self.rig_detach_btn.setToolTip("Stop following the target rig from the current frame on (Shift+D)")
+        self.rig_detach_btn.clicked.connect(self.detach_rig)
+        rig_form.addRow(self.rig_list)
+        rig_form.addRow(self.rig_delete_btn)
+        rig_form.addRow("Follows", self.rig_attach_label)
+        rig_form.addRow(self.rig_detach_btn)
+        right_layout.addWidget(self.rig_box)
         right_layout.addWidget(self._section_label("INSPECTOR"))
         self.inspector = QGroupBox("Nothing selected")
         form = QFormLayout(self.inspector)
@@ -440,10 +487,14 @@ class EditorWindow(QMainWindow):
         group_row.addWidget(self.action_ungroup_btn)
         self.action_save_limb_btn = QPushButton("Save Limb…")
         self.action_save_limb_btn.clicked.connect(self.save_limb_dialog)
+        self.action_fuse_btn = QPushButton("Fuse Rigs")
+        self.action_fuse_btn.setToolTip("Permanently merge the other rig into this one at these two pivots")
+        self.action_fuse_btn.clicked.connect(self.fuse_rigs)
         actions_layout.addWidget(self.action_delete_btn)
         actions_layout.addLayout(flip_row)
         actions_layout.addLayout(group_row)
         actions_layout.addWidget(self.action_save_limb_btn)
+        actions_layout.addWidget(self.action_fuse_btn)
         right_layout.addWidget(self.actions_box)
         self.actions_box.setVisible(False)
 
@@ -501,7 +552,11 @@ class EditorWindow(QMainWindow):
         # Not added to _lockable_actions on purpose: it needs to keep working
         # while a Solve is pending (that's how you mark the end / cancel).
         # These bypass the toolbar, so they need to be locked explicitly too.
-        self._lockable_actions.extend([save, open_action, spawn_child])
+        detach_rig = QAction(self)
+        detach_rig.setShortcut("Shift+D")
+        detach_rig.triggered.connect(self.detach_rig)
+        self.addAction(detach_rig)
+        self._lockable_actions.extend([save, open_action, spawn_child, detach_rig])
 
     def _add_action(self, menu: QMenu, text: str, callback) -> QAction:
         action = QAction(text, self)
@@ -528,6 +583,7 @@ class EditorWindow(QMainWindow):
             # Leave skeleton at the current frame's pose so Edit continues from it.
         if self._pending_mount_limb_id is not None:
             self._cancel_mount()
+        self.fuse_partner = None
         self.mode = mode
         self.canvas.mode = mode
         self.timeline.setVisible(mode.name == "Animate")
@@ -541,6 +597,7 @@ class EditorWindow(QMainWindow):
         )
         if not mode.can_use(self.tool):
             self.set_tool(Tool.SELECT)
+        self._refresh_rig_box()
         self.statusBar().showMessage(f"{mode.name} mode · {self.tool.value.title()} tool")
 
     def set_tool(self, tool: Tool) -> None:
@@ -554,10 +611,23 @@ class EditorWindow(QMainWindow):
         self.statusBar().showMessage(f"{self.mode.name} mode · {tool.value.title()} tool")
 
     def push_undo(self, coalesce: str | None = None) -> None:
+        """Snapshot every rig, not just the active one — Fuse removes a whole
+        rig, and restoring only the host's skeleton could never bring it
+        back. Skeletons and attachments are deep-copied; animations are kept
+        by reference, same as before multi-rig (pose data was never part of
+        undo), which also keeps a snapshot cheap enough to take per drag.
+        """
         if coalesce is not None and coalesce == getattr(self, "_undo_tag", None) and self._undo_stack:
             return
         self._undo_tag = coalesce
-        self._undo_stack.append(copy.deepcopy(self.project.skeleton))
+        # dataclasses.replace so any Rig field not listed here (e.g. active)
+        # is carried into the snapshot as-is instead of silently defaulted.
+        rigs = {
+            rid: dataclasses.replace(r, skeleton=copy.deepcopy(r.skeleton),
+                                     attached_to=copy.deepcopy(r.attached_to))
+            for rid, r in self.project.rigs.items()
+        }
+        self._undo_stack.append((rigs, self.project.active_rig_id))
         del self._undo_stack[:-50]
         self._update_undo_action()
 
@@ -567,7 +637,7 @@ class EditorWindow(QMainWindow):
     def undo(self) -> None:
         if not self._undo_stack:
             return
-        self.project.skeleton = self._undo_stack.pop()
+        self.project.rigs, self.project.active_rig_id = self._undo_stack.pop()
         self.selection.clear()
         self._refresh_all()
         self._update_undo_action()
@@ -710,11 +780,61 @@ class EditorWindow(QMainWindow):
         self._sync_selection_ui()
         self.statusBar().showMessage("Ungrouped")
 
+    def _on_theme_changed(self, _theme_id: str) -> None:
+        self.setStyleSheet(self._theme_stylesheet())
+        # Bone/pivot/handle colors are baked into their QGraphicsItems at
+        # construction (see renderer.py) rather than re-read live, so a
+        # rebuild is the simplest way to pick up the new palette.
+        self.canvas.rebuild()
+
+    def _toggle_frame_border(self) -> None:
+        show = self.frame_border_view_action.isChecked()
+        set_show_frame_border(show)
+        self.canvas.set_frame_border_visible(show)
+
+    def edit_frame_border(self) -> None:
+        from .frame_dialog import FrameBorderDialog
+
+        # A first-time border starts centered on what's in view, at a common
+        # video size, rather than at the scene origin somewhere off-screen.
+        centre = self.canvas.mapToScene(self.canvas.viewport().rect().center())
+        default = FrameBorder(1280, 720, round(centre.x() - 640), round(centre.y() - 360))
+        dialog = FrameBorderDialog(self.project.frame, default, self)
+        if not dialog.exec():
+            return
+        self.project.frame = dialog.result_frame()
+        if self.project.frame is not None and not self.frame_border_view_action.isChecked():
+            self.frame_border_view_action.setChecked(True)
+            self._toggle_frame_border()
+        self.canvas.rebuild()
+        f = self.project.frame
+        self.statusBar().showMessage(
+            f"Frame border {f.width:.0f}×{f.height:.0f} — exports render exactly this area" if f
+            else "Frame border removed — exports frame the animation's content automatically"
+        )
+
     def open_settings_dialog(self) -> None:
         from .settings_dialog import SettingsDialog
 
         dialog = SettingsDialog(self)
         dialog.exec()
+
+    def reload_window(self) -> None:
+        """Force every widget to re-pull the active theme's colors.
+
+        Most widgets pick up a theme switch on their own via
+        theme_changed (see theme.py); this is the manual fallback for
+        anything that doesn't — a floating dialog opened before the
+        switch, third-party chrome, etc.
+        """
+        self.setStyleSheet(self._theme_stylesheet())
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(theme_mod.app_stylesheet())
+            for widget in app.allWidgets():
+                widget.style().unpolish(widget)
+                widget.style().polish(widget)
+                widget.update()
 
     def save_rig_dialog(self) -> None:
         bone_ids = list(self.selection.bone_ids)
@@ -1195,6 +1315,7 @@ class EditorWindow(QMainWindow):
 
     def _after_selection_change(self) -> None:
         self._undo_tag = None
+        self.fuse_partner = None
         self._sync_selection_ui()
         self._sync_tree_selection()
         self.canvas._style_selection()
@@ -1377,6 +1498,7 @@ class EditorWindow(QMainWindow):
         self.action_group_btn.setEnabled(can_edit and bool(self.selection.bone_ids))
         self.action_ungroup_btn.setEnabled(can_edit and bool(self.selection.bone_ids))
         self.action_save_limb_btn.setEnabled(can_edit and bool(self.selection.bone_ids))
+        self.action_fuse_btn.setVisible(can_edit and self.fuse_partner is not None)
         for w in self._bone_rows:
             self._form.setRowVisible(w, bone is not None)
         for w in self._group_rows:
@@ -1585,15 +1707,289 @@ class EditorWindow(QMainWindow):
         self.canvas.set_skeleton(self.project.skeleton)
         self._sync_selection_ui()
         self._update_undo_action()
+        self._refresh_rig_box()
+
+    # -- Rigs: active rig, Fuse (Edit), Attach (Animate) ---------------------
+
+    def _refresh_rig_box(self) -> None:
+        self.rig_list.blockSignals(True)
+        self.rig_list.clear()
+        for rig in self.project.rigs.values():
+            item = QListWidgetItem(rig.skeleton.name + ("" if rig.active else "  (hidden)"))
+            item.setData(Qt.UserRole, rig.id)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if rig.active else Qt.Unchecked)
+            item.setToolTip("Checkbox shows or hides this rig; select it to edit it")
+            self.rig_list.addItem(item)
+            if rig.id == self.project.active_rig_id:
+                self.rig_list.setCurrentItem(item)
+        self.rig_list.blockSignals(False)
+        self.rig_delete_btn.setEnabled(self.mode.allows_structure_changes and len(self.project.rigs) > 1)
+        att = self.project.active_rig.attached_to
+        target = self.project.rigs.get(att.target_rig_id) if att else None
+        if att is None or target is None:
+            self.rig_attach_label.setText("not attached")
+        else:
+            span = f"from frame {att.start_frame}" + (f" to {att.end_frame - 1}" if att.end_frame is not None else "")
+            self.rig_attach_label.setText(f"{target.skeleton.name} · {span}")
+        animating = self.mode.name == "Animate"
+        self.rig_detach_btn.setEnabled(animating and att is not None and att.covers(self._anim_frame))
+
+    def _rig_row_changed(self, row: int) -> None:
+        item = self.rig_list.item(row)
+        if item is not None:
+            self.set_active_rig(item.data(Qt.UserRole))
+
+    def _rig_item_changed(self, item: QListWidgetItem) -> None:
+        self.set_rig_visible(item.data(Qt.UserRole), item.checkState() == Qt.Checked)
+
+    def set_rig_visible(self, rig_id: str, visible: bool) -> None:
+        """Show/hide a rig (Rig.active) — its data is never touched.
+
+        Hiding a rig that another visible rig follows is refused rather than
+        auto-releasing the follower: hiding is meant to be free of side
+        effects and fully reversible, and releasing would quietly edit a
+        *different* rig's attachment that re-showing could not restore. The
+        rig being edited can be hidden; editing moves to another visible rig
+        first, so the canvas never edits something it isn't drawing.
+        """
+        rig = self.project.rigs.get(rig_id)
+        if rig is None or rig.active == visible:
+            return
+        if not visible:
+            followers = self.project.followers_of(rig_id)
+            if followers:
+                names = ", ".join(f"'{f.skeleton.name}'" for f in followers)
+                self.statusBar().showMessage(
+                    f"Can't hide '{rig.skeleton.name}': {names} is attached to it — release or hide that first"
+                )
+                self._refresh_rig_box()
+                return
+            others = [r for r in self.project.rigs.values() if r.active and r.id != rig_id]
+            if not others:
+                self.statusBar().showMessage("At least one rig has to stay visible")
+                self._refresh_rig_box()
+                return
+        self.push_undo()
+        rig.active = visible
+        if not visible and rig_id == self.project.active_rig_id:
+            self.set_active_rig(others[0].id)
+        else:
+            self._refresh_all()
+            if self.mode.name == "Animate":
+                self._apply_anim_frame(self._anim_frame)
+        self.statusBar().showMessage(f"{'Showing' if visible else 'Hid'} '{rig.skeleton.name}'")
+
+    def delete_rig(self) -> None:
+        """Permanently remove the rig selected in the rig panel, after a
+        confirmation. Any rig following it is released (Project.remove_rig).
+        Edit mode only, like New Rig. Undoable like any structural edit."""
+        if not self.mode.allows_structure_changes:
+            self.statusBar().showMessage("Rigs can only be deleted in Edit mode")
+            return
+        rig = self.project.active_rig
+        if len(self.project.rigs) == 1:
+            self.statusBar().showMessage("A project always keeps at least one rig")
+            return
+        followers = [r for r in self.project.rigs.values()
+                     if r.attached_to and r.attached_to.target_rig_id == rig.id]
+        detail = f"This removes its {len(rig.skeleton.bones)} bone(s) and {len(rig.animation.poses)} keyframe(s)."
+        if followers:
+            detail += f" {len(followers)} rig(s) attached to it will be released."
+        reply = QMessageBox.question(
+            self, "Delete rig?", f"Delete rig '{rig.skeleton.name}'? {detail}\n\nYou can undo this.",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        self.push_undo()
+        name = rig.skeleton.name
+        self.project.remove_rig(rig.id)
+        self.selection.clear()
+        self.fuse_partner = None
+        self.canvas.reset_interaction()
+        self._refresh_all()
+        self.statusBar().showMessage(f"Deleted rig '{name}'")
+
+    def set_active_rig(self, rig_id: str) -> None:
+        """Make another rig the one being edited. The playhead is shared
+        across rigs, so it stays put; the timeline switches to showing this
+        rig's own keys, frame count and fps."""
+        if rig_id == self.project.active_rig_id or rig_id not in self.project.rigs:
+            return
+        if not self.project.rigs[rig_id].active:
+            self.statusBar().showMessage("That rig is hidden — tick its checkbox to show it before editing it")
+            self._refresh_rig_box()
+            return
+        self.project.active_rig_id = rig_id
+        self.selection.clear()
+        self.fuse_partner = None
+        self.canvas.reset_interaction()
+        self._refresh_all()
+        if self.mode.name == "Animate":
+            self._refresh_timeline()
+        self.statusBar().showMessage(f"Editing rig '{self.project.skeleton.name}'")
+
+    def new_rig(self) -> None:
+        if not self.mode.allows_structure_changes:
+            self.statusBar().showMessage("Rigs can only be added in Edit mode")
+            return
+        self.push_undo()
+        rig = self.project.add_rig(Rig(skeleton=Skeleton(name=f"Rig {len(self.project.rigs) + 1}")))
+        self.set_active_rig(rig.id)
+        self.statusBar().showMessage(f"Added '{rig.skeleton.name}' — draw its bones with the Bone tool")
+
+    def import_rig_as_new_rig_dialog(self) -> None:
+        if not self.mode.allows_structure_changes:
+            self.statusBar().showMessage("Rigs can only be added in Edit mode")
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import Rig as New Rig", "", "BoneRig Rig (*.json)", options=self._dlg_options
+        )
+        if not path:
+            return
+        pivots, bones, images = load_rig(Path(path))
+        if not bones:
+            self.statusBar().showMessage("That file has no bones to import")
+            return
+        self.push_undo()
+        skeleton = Skeleton(name=Path(path).stem)
+        # Grafted (fresh ids), not loaded as-is: importing the same file
+        # twice, or a file cut from a rig already in this project, would
+        # otherwise put two rigs on the same pivot ids — and every
+        # rig_for_pivot-style lookup assumes ids are unique project-wide.
+        new_ids = skeleton.graft(pivots, bones, images, offset=(24.0, 24.0))
+        rig = self.project.add_rig(Rig(skeleton=skeleton))
+        self.set_active_rig(rig.id)
+        self.select_bones(new_ids, new_ids[-1])
+        self.statusBar().showMessage(f"Imported '{skeleton.name}' as a new rig")
+
+    def can_fuse_with(self, pivot_id: str) -> bool:
+        """True if Ctrl-clicking `pivot_id` should mark it as the Fuse
+        partner: Edit mode, exactly one pivot already selected on the active
+        rig (the host side), and `pivot_id` on some other rig."""
+        if not self.mode.allows_structure_changes or self.selection.bone_ids:
+            return False
+        if len(self.selection.pivot_ids) != 1 or self.selection.pivot_id not in self.project.skeleton.pivots:
+            return False
+        other = self.project.rig_for_pivot(pivot_id)
+        return other is not None and other.id != self.project.active_rig_id
+
+    def set_fuse_partner(self, pivot_id: str) -> None:
+        self.fuse_partner = pivot_id
+        other = self.project.rig_for_pivot(pivot_id)
+        self._sync_selection_ui()
+        self.canvas._style_selection()
+        self.canvas.update()
+        self.statusBar().showMessage(
+            f"Fuse pair: this rig + '{other.skeleton.name}' — Fuse Rigs to merge them permanently"
+        )
+
+    def fuse_rigs(self) -> None:
+        if not self.mode.allows_structure_changes or self.fuse_partner is None:
+            return
+        host = self.project.active_rig
+        host_pivot = self.selection.pivot_id
+        other = self.project.rig_for_pivot(self.fuse_partner)
+        if other is None or other is host or host_pivot not in host.skeleton.pivots:
+            return
+        if other.animation.poses:
+            reply = QMessageBox.question(
+                self,
+                "Fuse rigs?",
+                f"'{other.skeleton.name}' has {len(other.animation.poses)} keyframe(s). Fusing it into "
+                f"'{host.skeleton.name}' drops them — only its rest pose is kept. Continue?",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+        self.push_undo()
+        name = other.skeleton.name
+        if not self.project.fuse(host.id, host_pivot, other.id, self.fuse_partner):
+            self._undo_stack.pop()
+            self._update_undo_action()
+            self.statusBar().showMessage("Couldn't fuse those rigs there")
+            return
+        self.fuse_partner = None
+        self._refresh_all()
+        self.select_pivot(host_pivot)
+        self.statusBar().showMessage(f"Fused '{name}' into '{host.skeleton.name}'")
+
+    def _snap_target(self, pivot_id: str) -> tuple[Rig, str] | None:
+        """Closest pivot on another rig within snap distance of the active
+        rig's `pivot_id`. Rigs that follow something aren't offered as
+        targets — chains are deliberately unsupported (see Attachment)."""
+        own = self.project.skeleton.pivots.get(pivot_id)
+        if own is None:
+            return None
+        best, best_d = None, self.canvas._threshold(14)
+        for rig in self.project.rigs.values():
+            if rig.id == self.project.active_rig_id or rig.attached_to is not None or not rig.active:
+                continue
+            for pid, p in rig.skeleton.pivots.items():
+                if p.on_bone in rig.skeleton.bones:
+                    continue
+                d = ((p.x - own.x) ** 2 + (p.y - own.y) ** 2) ** 0.5
+                if d < best_d:
+                    best, best_d = (rig, pid), d
+        return best
+
+    def finish_rigid_drag(self, pivot_id: str) -> None:
+        """End of a Shift-drag in Animate: snap + attach if the grabbed pivot
+        was dropped on another rig's pivot; otherwise, if this rig was
+        following something on this frame, dragging it away releases it
+        from here on. Either way the new position is Set on this frame, like
+        any other pose edit."""
+        rig = self.project.active_rig
+        frame = self._anim_frame
+        followed = any(r.attached_to and r.attached_to.target_rig_id == rig.id
+                       for r in self.project.rigs.values())
+        target = None if followed else self._snap_target(pivot_id)
+        if target is not None:
+            target_rig, target_pid = target
+            own, tp = rig.skeleton.pivots[pivot_id], target_rig.skeleton.pivots[target_pid]
+            dx, dy = tp.x - own.x, tp.y - own.y
+            for p in rig.skeleton.pivots.values():
+                p.set_position(p.x + dx, p.y + dy)
+            rig.attached_to = Attachment(target_rig.id, target_pid, pivot_id, frame)
+            msg = f"Attached to '{target_rig.skeleton.name}' from frame {frame}"
+        elif rig.attached_to is not None and rig.attached_to.covers(frame):
+            rig.release(frame)
+            msg = f"Released from frame {frame}"
+        elif followed:
+            msg = "Moved rig — it can't attach to anything while another rig follows it"
+        else:
+            msg = "Moved rig"
+        self.on_pose_edited()
+        self._apply_anim_frame(frame)
+        self.statusBar().showMessage(msg)
+
+    def detach_rig(self) -> None:
+        """Release the active rig from the current frame on. Its on-screen
+        (attached) position is Set on this frame first, so it stays exactly
+        where it is here instead of jumping back to its own stored pose."""
+        if self.mode.name != "Animate" or self._posing_locked:
+            return
+        rig = self.project.active_rig
+        frame = self._anim_frame
+        if rig.attached_to is None or not rig.attached_to.covers(frame):
+            self.statusBar().showMessage("This rig isn't following anything on this frame")
+            return
+        self.push_undo()
+        rig.animation.set_pose(frame, capture_pose(rig.skeleton))
+        rig.release(frame)
+        self._apply_anim_frame(frame)
+        self._refresh_timeline()
+        self.statusBar().showMessage(f"Detached from frame {frame}")
 
     # -- Animate mode -------------------------------------------------------
 
     def _enter_animate(self) -> None:
-        anim = self.project.animation
-        anim.ensure_rest(self.project.skeleton)
-        if not anim.poses:
-            # Seed frame 0 with the current rest pose so the timeline has an anchor.
-            anim.set_pose(0, capture_pose(self.project.skeleton))
+        for rig in self.project.rigs.values():
+            rig.animation.ensure_rest(rig.skeleton)
+            if not rig.animation.poses:
+                # Seed frame 0 with the current rest pose so the timeline has an anchor.
+                rig.animation.set_pose(0, capture_pose(rig.skeleton))
         self._anim_frame = 0
         self._apply_anim_frame(0)
         self._refresh_timeline()
@@ -1641,12 +2037,10 @@ class EditorWindow(QMainWindow):
         self._active_easing_curve().markers = {int(f): float(v) for f, v in markers.items()}
 
     def _apply_anim_frame(self, frame: int) -> None:
-        anim = self.project.animation
-        pose = anim.pose_for_display(frame)
-        if pose:
-            apply_pose(self.project.skeleton, pose)
+        resolve_frame(self.project.rigs.values(), frame)
         self.canvas.rebuild()
         self._sync_selection_ui()
+        self._refresh_rig_box()
 
     def on_pose_edited(self) -> None:
         """Called by the canvas after a drag settles — commit pose as Set on current frame."""
@@ -1864,6 +2258,7 @@ class EditorWindow(QMainWindow):
             self._update_undo_action()
         self.tree.setEnabled(not locked)
         self.inspector.setEnabled(not locked)
+        self.rig_box.setEnabled(not locked)
         self.timeline.set_locked(locked, pending_text)
 
     def _play_toggled(self, on: bool) -> None:
@@ -1905,8 +2300,9 @@ class EditorWindow(QMainWindow):
         progress = self._make_export_progress("Exporting WebP…", self.project.animation.frame_count)
         try:
             n = export_transparent_webp(
-                self.project.skeleton, self.project.animation, Path(selected),
+                list(self.project.rigs.values()), self.project.animation, Path(selected),
                 progress_callback=self._export_progress_callback(progress),
+                frame=self.project.frame.bounds() if self.project.frame else None,
             )
             progress.close()
             if n:
@@ -1936,11 +2332,12 @@ class EditorWindow(QMainWindow):
         progress = self._make_export_progress("Exporting MP4…", self.project.animation.frame_count)
         try:
             n = export_video_mp4(
-                self.project.skeleton,
+                list(self.project.rigs.values()),
                 self.project.animation,
                 Path(selected),
                 background=bg,
                 progress_callback=self._export_progress_callback(progress),
+                frame=self.project.frame.bounds() if self.project.frame else None,
             )
             progress.close()
             if n:

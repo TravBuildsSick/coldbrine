@@ -1,7 +1,7 @@
 from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QHBoxLayout, QPushButton, QWidget
-from ..theme import HAIRLINE_HEX, PANEL_HEX, PLASMA_HEX, TEXT_HEX
+from .. import theme as theme_mod
 from .tools import Tool
 
 _LABELS = {Tool.SELECT: "Select", Tool.BONE: "Bone", Tool.PIN: "Pin"}
@@ -15,28 +15,6 @@ class ToolPalette(QWidget):
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setStyleSheet(f"""
-            ToolPalette {{
-                background: {PANEL_HEX};
-                border: 1px solid {HAIRLINE_HEX};
-                border-radius: 8px;
-            }}
-            QPushButton {{
-                background: transparent;
-                color: {TEXT_HEX};
-                border: none;
-                border-radius: 5px;
-                padding: 5px 9px;
-                font-weight: 600;
-            }}
-            QPushButton:hover {{
-                background: {HAIRLINE_HEX};
-            }}
-            QPushButton:checked {{
-                background: {PLASMA_HEX};
-                color: {PANEL_HEX};
-            }}
-        """)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(2)
@@ -48,6 +26,32 @@ class ToolPalette(QWidget):
             layout.addWidget(btn)
             self._buttons[tool] = btn
         self.adjustSize()
+        self._apply_theme_colors()
+        theme_mod.theme_manager.theme_changed.connect(self._apply_theme_colors)
+
+    def _apply_theme_colors(self) -> None:
+        self.setStyleSheet(f"""
+            ToolPalette {{
+                background: {theme_mod.PANEL_HEX};
+                border: 1px solid {theme_mod.HAIRLINE_HEX};
+                border-radius: 8px;
+            }}
+            QPushButton {{
+                background: transparent;
+                color: {theme_mod.TEXT_HEX};
+                border: none;
+                border-radius: 5px;
+                padding: 5px 9px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{
+                background: {theme_mod.HAIRLINE_HEX};
+            }}
+            QPushButton:checked {{
+                background: {theme_mod.PLASMA_HEX};
+                color: {theme_mod.PANEL_HEX};
+            }}
+        """)
 
     def _choose(self, tool: Tool) -> None:
         self.set_active(tool)

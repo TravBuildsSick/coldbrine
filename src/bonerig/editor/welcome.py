@@ -4,7 +4,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
     QPushButton, QVBoxLayout, QWidget)
 from ..project.recent import recent_paths
-from ..theme import ION_HEX, TEXT_HEX, TEXT_MUTED_HEX
+from .. import theme as theme_mod
 
 
 class WelcomeWindow(QWidget):
@@ -20,12 +20,10 @@ class WelcomeWindow(QWidget):
         layout.setContentsMargins(32, 32, 32, 32)
         layout.setSpacing(12)
 
-        title = QLabel("BoneRig")
-        title.setStyleSheet(f"font-size: 32px; font-weight: 600; color: {TEXT_HEX};")
-        layout.addWidget(title)
-        sub = QLabel("2D skeletal rigging editor")
-        sub.setStyleSheet(f"color: {TEXT_MUTED_HEX};")
-        layout.addWidget(sub)
+        self._title = QLabel("BoneRig")
+        layout.addWidget(self._title)
+        self._sub = QLabel("2D skeletal rigging editor")
+        layout.addWidget(self._sub)
 
         buttons = QHBoxLayout()
         new_btn = QPushButton("New Project")
@@ -37,9 +35,10 @@ class WelcomeWindow(QWidget):
         buttons.addStretch()
         layout.addLayout(buttons)
 
-        recent_lbl = QLabel("Recent")
-        recent_lbl.setStyleSheet(f"color: {ION_HEX}; font-weight: 600;")
-        layout.addWidget(recent_lbl)
+        self._recent_lbl = QLabel("Recent")
+        layout.addWidget(self._recent_lbl)
+        self._apply_theme_colors()
+        theme_mod.theme_manager.theme_changed.connect(self._apply_theme_colors)
         self.recent_list = QListWidget()
         self.recent_list.itemActivated.connect(self._open_recent)
         for p in recent_paths():
@@ -50,6 +49,11 @@ class WelcomeWindow(QWidget):
             self.recent_list.addItem("No recent projects")
             self.recent_list.setEnabled(False)
         layout.addWidget(self.recent_list, 1)
+
+    def _apply_theme_colors(self) -> None:
+        self._title.setStyleSheet(f"font-size: 32px; font-weight: 600; color: {theme_mod.TEXT_HEX};")
+        self._sub.setStyleSheet(f"color: {theme_mod.TEXT_MUTED_HEX};")
+        self._recent_lbl.setStyleSheet(f"color: {theme_mod.ION_HEX}; font-weight: 600;")
 
     def _open_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Open BoneRig Project", "", "BoneRig JSON (*.json)")

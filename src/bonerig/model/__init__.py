@@ -14,6 +14,7 @@ from .image_layer import ImageLayer
 from .limb import Limb, Motion
 from .local_frame import local_to_world, mount_frame, world_to_local
 from .pivot import Pivot
+from .rig import Attachment, Rig, apply_attachments, resolve_frame
 from .skeleton import Skeleton
 
 __all__ = [
@@ -34,5 +35,9 @@ __all__ = [
     "mount_frame",
     "world_to_local",
     "Pivot",
+    "Attachment",
+    "Rig",
+    "apply_attachments",
+    "resolve_frame",
     "Skeleton",
 ]

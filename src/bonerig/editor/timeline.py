@@ -10,9 +10,9 @@ from __future__ import annotations
 
 from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QRectF, Qt, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
+from .. import theme as theme_mod
 from ..theme import (
     ABYSS, ACID, HAIRLINE, ION, PLASMA, TEXT, TEXT_MUTED,
-    PLASMA_HEX,
 )
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -303,9 +303,17 @@ class EaseCurveBar(QWidget):
         self._frame_count = 24
         self._px_per_frame = DEFAULT_PX_PER_FRAME
         self._markers: dict[int, float] = {}
-        self._accent = QColor(ION)
+        self._scoped = False
         self._dragging_frame: int | None = None
         self._apply_width()
+
+    @property
+    def _accent(self) -> QColor:
+        # Resolved live off the theme module's QColor singletons (mutated in
+        # place by apply_theme) rather than cached, so a theme switch is
+        # reflected on the next repaint without this widget needing to know
+        # about theme_changed itself.
+        return theme_mod.PLASMA if self._scoped else theme_mod.ION
 
     def _apply_width(self) -> None:
         self.setFixedWidth(max(1, int(self._frame_count * self._px_per_frame)))
@@ -323,8 +331,8 @@ class EaseCurveBar(QWidget):
     def zoom(self) -> float:
         return self._px_per_frame
 
-    def set_accent(self, color: QColor) -> None:
-        self._accent = QColor(color)
+    def set_scoped(self, scoped: bool) -> None:
+        self._scoped = scoped
         self.update()
 
     def set_markers(self, markers: dict[int, float]) -> None:
@@ -475,12 +483,10 @@ class TimelineWidget(QWidget):
         root.addWidget(self.bar_scroll)
 
         self.pending_label = QLabel("")
-        self.pending_label.setStyleSheet(f"color: {PLASMA_HEX};")
         self.pending_label.setVisible(False)
         root.addWidget(self.pending_label)
 
         self.range_label = QLabel("")
-        self.range_label.setStyleSheet(f"color: {PLASMA_HEX};")
         self.range_label.setVisible(False)
         root.addWidget(self.range_label)
 
@@ -614,6 +620,14 @@ class TimelineWidget(QWidget):
         self._ease_mode = "global"
         self._block = False
 
+        self._apply_theme_colors()
+        theme_mod.theme_manager.theme_changed.connect(self._apply_theme_colors)
+
+    def _apply_theme_colors(self) -> None:
+        style = f"color: {theme_mod.PLASMA_HEX};"
+        self.pending_label.setStyleSheet(style)
+        self.range_label.setStyleSheet(style)
+
     def set_state(
         self,
         frame_count: int,
@@ -644,7 +658,7 @@ class TimelineWidget(QWidget):
         self._ease_mode = ease_mode
         self.ease_bar.set_frame_count(self._frame_count)
         self.ease_bar.set_markers(ease_markers or {})
-        self.ease_bar.set_accent(QColor(PLASMA if ease_mode == "scoped" else ION))
+        self.ease_bar.set_scoped(ease_mode == "scoped")
         self.ease_global_btn.setChecked(ease_mode == "global")
         self.ease_scoped_btn.setChecked(ease_mode == "scoped")
         self.ease_scoped_btn.setEnabled(scoped_available)

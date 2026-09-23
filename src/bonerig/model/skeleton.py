@@ -74,6 +74,12 @@ class Skeleton:
     def bones_for_pivot(self, pivot_id: str) -> list[Bone]:
         return [b for b in self.bones.values() if pivot_id in (b.start_pivot_id, b.end_pivot_id)]
 
+    def is_pivot_anchored(self, pivot_id: str) -> bool:
+        """True if this pivot is an endpoint of an anchor bone — meant to
+        stay put, so it shouldn't be directly draggable either (see solve(),
+        which already refuses to drag an anchor bone's own rod apart)."""
+        return any(b.anchor for b in self.bones_for_pivot(pivot_id))
+
     def bone_segment(self, bone: Bone) -> tuple[float, float, float, float]:
         """The bone drawn as a rigid rod: from its start pivot, exactly `length` toward its end pivot."""
         a = self.pivots[bone.start_pivot_id]
@@ -282,6 +288,55 @@ class Skeleton:
         limb.mounted = True
         return True
 
+    def absorb(self, other: "Skeleton", own_pivot_id: str, other_pivot_id: str) -> dict[str, str] | None:
+        """Fuse a whole second rig into this one at a single joint — the
+        same graft-then-merge_pivots mechanism mount_limb uses, applied to
+        every bone/pivot/image of `other` instead of a limb's subtree.
+
+        `other` is grafted in shifted so its chosen pivot lands exactly on
+        ours *before* merging. merge_pivots moves nothing — it just points
+        the source pivot's bones at the target and recomputes their
+        length/rotation from wherever the target already is — so merging
+        two rigs that sit apart on the canvas would stretch the joining
+        bones across the gap. mount_limb gets away without this because the
+        user positions a limb first; whole rigs can be anywhere.
+
+        graft() doesn't carry groups or limbs, so those are copied here,
+        remapped through the graft's id maps. Bone names are kept as-is
+        (not renumbered): they're the other rig's user-facing names.
+
+        `other` itself is left untouched. Returns other's old pivot id ->
+        this skeleton's pivot id (the merged pivot maps to own_pivot_id),
+        or None if nothing was changed.
+        """
+        own = self.pivots.get(own_pivot_id)
+        theirs = other.pivots.get(other_pivot_id)
+        if own is None or theirs is None:
+            return None
+        pivots, bones, images = other.extract(
+            list(other.bones), pivot_ids=list(other.pivots), image_ids=list(other.images)
+        )
+        offset = (own.x - theirs.x, own.y - theirs.y)
+        _, pid_map, bid_map = self._graft_impl(pivots, bones, images, offset, rename=False)
+        if not self.merge_pivots(pid_map[other_pivot_id], own_pivot_id):
+            return None  # unreachable with fresh ids, but never leave half a fuse
+        pid_map[other_pivot_id] = own_pivot_id
+
+        for group in other.groups.values():
+            copy_ = BoneGroup(name=group.name, locked=group.locked,
+                              bone_ids=[bid_map[b] for b in group.bone_ids if b in bid_map])
+            self.groups[copy_.id] = copy_
+        for limb in other.limbs.values():
+            copy_ = copy.deepcopy(limb)
+            copy_.id = new_id()
+            copy_.mount_pivot_id = pid_map.get(limb.mount_pivot_id, limb.mount_pivot_id)
+            copy_.first_joint_pivot_id = pid_map.get(limb.first_joint_pivot_id, limb.first_joint_pivot_id)
+            copy_.bone_ids = [bid_map[b] for b in limb.bone_ids if b in bid_map]
+            # Order matters: Motions are positional against pivot_ids (see Limb).
+            copy_.pivot_ids = [pid_map[p] for p in limb.pivot_ids if p in pid_map]
+            self.limbs[copy_.id] = copy_
+        return pid_map
+
     # -- duplicate / graft -------------------------------------------------
 
     def extract(self, bone_ids, pivot_ids=(), image_ids=()):
@@ -460,12 +515,14 @@ class Skeleton:
                 anchored.add(b.start_pivot_id)
                 anchored.add(b.end_pivot_id)
 
-        def fixed(pid: str) -> bool:
+        def hard_fixed(pid: str) -> bool:
+            # Structurally immovable — nothing the solver does can budge it.
+            # Distinct from merely "held" (a live drag target): a drag target
+            # still has to stay within reach of a hard-fixed point on the
+            # same bone, rather than being exempted from that bone's rigid
+            # length the moment both ends look "fixed" for any reason.
             p = self.pivots.get(pid)
-            # An anchored bone's ends never move under a pull from elsewhere; a pin
-            # on that end still wins (contradictory combo, resolved by _apply_pins).
-            return bool(p and (pid in held or pid in anchored
-                               or p.pinned_to in self.pivots or p.on_bone in self.bones))
+            return bool(p and (pid in anchored or p.pinned_to in self.pivots or p.on_bone in self.bones))
 
         for _ in range(max(1, iterations)):
             self._apply_pins(skip=held)
@@ -474,9 +531,23 @@ class Skeleton:
                 b = self.pivots.get(bone.end_pivot_id)
                 if a is None or b is None:
                     continue
-                af, bf = fixed(bone.start_pivot_id), fixed(bone.end_pivot_id)
+                a_held, b_held = bone.start_pivot_id in held, bone.end_pivot_id in held
+                af = hard_fixed(bone.start_pivot_id) or a_held
+                bf = hard_fixed(bone.end_pivot_id) or b_held
                 if af and bf:
-                    continue
+                    if a_held == b_held:
+                        # Both held (moved together, e.g. a rigid multi-bone
+                        # drag — already in sync) or both hard-fixed for
+                        # independent reasons with no active drag to referee —
+                        # neither has a valid move to make here.
+                        continue
+                    # Exactly one end is currently held. A live drag always
+                    # contests a static lock on that same point — even one
+                    # from this very bone's own anchor flag, i.e. the user
+                    # dragging an anchor bone's own pivot directly — so the
+                    # held end gives way (gets pulled back to the bone's max
+                    # reach) while the other, undragged end stays put.
+                    af, bf = not a_held, not b_held
                 dx, dy = b.x - a.x, b.y - a.y
                 dist = hypot(dx, dy) or 1e-6
                 rest = bone.length

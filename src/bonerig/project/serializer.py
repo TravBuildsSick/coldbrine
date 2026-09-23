@@ -2,8 +2,8 @@ from __future__ import annotations
 import json
 import shutil
 from pathlib import Path
-from ..model import Animation, Bone, BoneGroup, EaseCurve, ImageLayer, Limb, Motion, Pivot, Skeleton
-from .project import Project
+from ..model import Animation, Attachment, Bone, BoneGroup, EaseCurve, ImageLayer, Limb, Motion, Pivot, Rig, Skeleton
+from .project import FrameBorder, Project
 
 _PIVOT_FIELDS = {"x", "y", "id", "pinned_to", "elasticity", "on_bone", "on_bone_t"}
 _BONE_FIELDS = {"id", "name", "start_pivot_id", "end_pivot_id", "length", "rotation",
@@ -12,6 +12,8 @@ _IMAGE_FIELDS = {"path", "id", "name", "x", "y", "rotation", "scale", "scale_x",
                   "z_index", "pivot_ids", "anchors"}
 _GROUP_FIELDS = {"id", "name", "bone_ids", "locked"}
 _LIMB_FIELDS = {"id", "name", "mount_pivot_id", "first_joint_pivot_id", "bone_ids", "pivot_ids", "mounted"}
+_ATTACHMENT_FIELDS = {"target_rig_id", "target_pivot_id", "own_pivot_id", "start_frame", "end_frame"}
+_FRAME_FIELDS = {"width", "height", "x", "y"}
 
 
 def _load_image(fields: dict) -> ImageLayer:
@@ -107,31 +109,18 @@ def _load_animation(raw: dict | None) -> Animation:
     )
 
 
-def _dict(project: Project) -> dict:
-    s = project.skeleton
+def _skeleton_dict(s: Skeleton) -> dict:
     return {
-        "version": 3,
-        "skeleton": {
-            "name": s.name,
-            "pivots": [vars(p) for p in s.pivots.values()],
-            "bones": [_bone_dict(b) for b in s.bones.values()],
-            "images": [vars(i) for i in s.images.values()],
-            "groups": [vars(g) for g in s.groups.values()],
-            "limbs": [_limb_dict(l) for l in s.limbs.values()],
-        },
-        "animation": _animation_dict(project.animation),
+        "name": s.name,
+        "pivots": [vars(p) for p in s.pivots.values()],
+        "bones": [_bone_dict(b) for b in s.bones.values()],
+        "images": [vars(i) for i in s.images.values()],
+        "groups": [vars(g) for g in s.groups.values()],
+        "limbs": [_limb_dict(l) for l in s.limbs.values()],
     }
 
 
-def save_project(project: Project, path: Path) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(_dict(project), indent=2), encoding="utf-8")
-
-
-def load_project(path: Path) -> Project:
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    raw = data["skeleton"]
+def _load_skeleton(raw: dict) -> Skeleton:
     skeleton = Skeleton(name=raw.get("name", "Character"))
     for p in raw.get("pivots", []):
         skeleton.add_pivot(Pivot(**{k: v for k, v in p.items() if k in _PIVOT_FIELDS}))
@@ -146,8 +135,76 @@ def load_project(path: Path) -> Project:
     for l in raw.get("limbs", []):
         limb = _load_limb(l)
         skeleton.limbs[limb.id] = limb
-    animation = _load_animation(data.get("animation"))
-    return Project(skeleton=skeleton, animation=animation, path=Path(path))
+    return skeleton
+
+
+def _load_attachment(raw: dict | None) -> Attachment | None:
+    if not raw:
+        return None
+    try:
+        return Attachment(**{k: v for k, v in raw.items() if k in _ATTACHMENT_FIELDS})
+    except TypeError:
+        return None  # missing a required field — drop it rather than fail the whole load
+
+
+def _load_frame(raw: dict | None) -> FrameBorder | None:
+    if not raw:
+        return None
+    try:
+        frame = FrameBorder(**{k: float(v) for k, v in raw.items() if k in _FRAME_FIELDS})
+    except (TypeError, ValueError):
+        return None
+    return frame if frame.width > 0 and frame.height > 0 else None
+
+
+def _dict(project: Project) -> dict:
+    # v4: every rig is written the same way — a one-rig project is just a
+    # one-element list. Each entry's skeleton/animation shape is exactly
+    # v3's top-level shape, so the per-rig reader is also the v3 reader.
+    # "frame" and each rig's "active" are optional on load, so v4 files
+    # written before they existed still open unchanged.
+    return {
+        "version": 4,
+        "active_rig": project.active_rig_id,
+        "frame": vars(project.frame) if project.frame else None,
+        "rigs": [
+            {
+                "id": rig.id,
+                "skeleton": _skeleton_dict(rig.skeleton),
+                "animation": _animation_dict(rig.animation),
+                "attached_to": vars(rig.attached_to) if rig.attached_to else None,
+                "active": rig.active,
+            }
+            for rig in project.rigs.values()
+        ],
+    }
+
+
+def save_project(project: Project, path: Path) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(_dict(project), indent=2), encoding="utf-8")
+
+
+def load_project(path: Path) -> Project:
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if "rigs" not in data:
+        # v1-v3: a single top-level skeleton + animation is a one-rig project.
+        rig = Rig(skeleton=_load_skeleton(data["skeleton"]), animation=_load_animation(data.get("animation")))
+        return Project(rigs=[rig], path=Path(path))
+    rigs = []
+    for raw in data["rigs"]:
+        kwargs = {
+            "skeleton": _load_skeleton(raw.get("skeleton") or {}),
+            "animation": _load_animation(raw.get("animation")),
+            "attached_to": _load_attachment(raw.get("attached_to")),
+            "active": bool(raw.get("active", True)),
+        }
+        if raw.get("id"):
+            kwargs["id"] = raw["id"]
+        rigs.append(Rig(**kwargs))
+    return Project(rigs=rigs, active_rig_id=data.get("active_rig"), path=Path(path),
+                   frame=_load_frame(data.get("frame")))
 
 
 # -- rig files: a reusable slice of a skeleton, optionally with its images ----
