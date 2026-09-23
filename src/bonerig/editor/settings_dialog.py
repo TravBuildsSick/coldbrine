@@ -1,9 +1,10 @@
-"""Settings dialog. Scoped to just theme selection for now — structured so
-more settings (a QFormLayout section per topic) can be added later without
-redesigning it.
+"""Settings dialog: theme selection plus a small Viewport section —
+structured so more settings (a QFormLayout section per topic) can be added
+later without redesigning it.
 
-Deliberately no OK/Cancel/Apply distinction: selecting a theme applies and
-persists it immediately (live preview), and there's just one Close button.
+Deliberately no OK/Cancel/Apply distinction: selecting a theme or toggling a
+checkbox applies and persists it immediately (live preview), and there's just
+one Close button.
 An Apply/Cancel split would need to define what "Cancel" restores to, which
 isn't worth the complexity for a single settings screen — see the handoff
 thread with ChatGPT, which flagged this same ambiguity.
@@ -13,11 +14,11 @@ from __future__ import annotations
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton, QVBoxLayout,
+    QCheckBox, QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton, QVBoxLayout,
 )
 
 from .. import theme as theme_mod
-from ..project.settings import get_theme_id, set_theme_id
+from ..project.settings import get_theme_id, get_zoom_to_focus, set_theme_id, set_zoom_to_focus
 from ..theme_presets import DEFAULT_THEME_ID, THEMES, Theme
 
 _SWATCH_SIZE = QSize(96, 28)
@@ -60,6 +61,16 @@ class SettingsDialog(QDialog):
         self.theme_list.currentRowChanged.connect(self._on_row_changed)
         root.addWidget(self.theme_list)
 
+        root.addWidget(QLabel("Viewport"))
+        self.zoom_to_focus = QCheckBox("Zoom to focus")
+        self.zoom_to_focus.setToolTip(
+            "Wheel zoom centers on the selected bone or pivot instead of the mouse pointer.\n"
+            "With nothing selected, zoom still follows the pointer."
+        )
+        self.zoom_to_focus.setChecked(get_zoom_to_focus())
+        self.zoom_to_focus.toggled.connect(set_zoom_to_focus)
+        root.addWidget(self.zoom_to_focus)
+
         button_row = QHBoxLayout()
         self.restore_btn = QPushButton("Restore Default")
         self.restore_btn.clicked.connect(self._restore_default)
@@ -75,6 +86,7 @@ class SettingsDialog(QDialog):
             self._apply(self._ids[row])
 
     def _restore_default(self) -> None:
+        self.zoom_to_focus.setChecked(False)
         if DEFAULT_THEME_ID in self._ids:
             self.theme_list.setCurrentRow(self._ids.index(DEFAULT_THEME_ID))
         else:
