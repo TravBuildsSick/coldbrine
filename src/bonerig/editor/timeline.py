@@ -454,6 +454,9 @@ class TimelineWidget(QWidget):
     cancel_posing_requested = Signal()
     play_toggled = Signal(bool)
     frame_count_changed = Signal(int)
+    fps_changed = Signal(int)
+    copy_requested = Signal()
+    paste_requested = Signal()
     frames_clear_requested = Signal(int, int)
     frames_remove_requested = Signal(int, int)
     onion_skin_toggled = Signal(bool)
@@ -569,6 +572,16 @@ class TimelineWidget(QWidget):
             "delete everything past frame 5."
         )
         self.count_spin.editingFinished.connect(self._count_changed)
+        self.copy_btn = QPushButton("Copy")
+        self.copy_btn.clicked.connect(self.copy_requested.emit)
+        self.paste_btn = QPushButton("Paste")
+        self.paste_btn.clicked.connect(self.paste_requested.emit)
+        self.fps_spin = QSpinBox()
+        self.fps_spin.setRange(1, 60)
+        self.fps_spin.setValue(12)
+        self.fps_spin.setSuffix(" fps")
+        self.fps_spin.setToolTip("Playback and export speed, in frames per second.")
+        self.fps_spin.valueChanged.connect(self._fps_changed)
         self.mark_btn = QPushButton("Set frame")
         self.mark_btn.setToolTip("Commit the current arrangement onto this frame (makes it Set).")
         self.mark_btn.clicked.connect(self.mark_requested.emit)
@@ -597,6 +610,8 @@ class TimelineWidget(QWidget):
             self.count_spin,
             self.mark_btn,
             self.clear_btn,
+            self.copy_btn,
+            self.paste_btn,
         )
         row.addWidget(self.zoom_out_btn)
         row.addWidget(self.zoom_in_btn)
@@ -606,6 +621,7 @@ class TimelineWidget(QWidget):
         row.addWidget(self.play_btn)
         for w in self._lockable:
             row.addWidget(w)
+        row.addWidget(self.fps_spin)
         row.addWidget(self.frame_label)
         row.addWidget(self.cancel_posing_btn)
         row.addWidget(self.onion_btn)
@@ -637,8 +653,10 @@ class TimelineWidget(QWidget):
         ease_markers: dict[int, float] | None = None,
         ease_mode: str = "global",
         scoped_available: bool = False,
+        fps: float = 12.0,
     ) -> None:
         self._block = True
+        self.fps_spin.setValue(round(fps))
         self._frame_count = max(1, frame_count)
         self._current = max(0, min(current, self._frame_count - 1))
         self._set_frames = set(set_frames)
@@ -665,6 +683,10 @@ class TimelineWidget(QWidget):
 
         self._scroll_to_current()
         self._block = False
+
+    def _fps_changed(self, value: int) -> None:
+        if not self._block:
+            self.fps_changed.emit(value)
 
     def _set_ease_mode(self, mode: str) -> None:
         if mode == self._ease_mode:

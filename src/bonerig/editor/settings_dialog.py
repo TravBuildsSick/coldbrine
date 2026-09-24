@@ -18,7 +18,8 @@ from PySide6.QtWidgets import (
 )
 
 from .. import theme as theme_mod
-from ..project.settings import get_theme_id, get_zoom_to_focus, set_theme_id, set_zoom_to_focus
+from ..project.settings import (get_block_compositing, get_gpu_canvas, get_theme_id, get_zoom_to_focus,
+    set_block_compositing, set_gpu_canvas, set_theme_id, set_zoom_to_focus)
 from ..theme_presets import DEFAULT_THEME_ID, THEMES, Theme
 
 _SWATCH_SIZE = QSize(96, 28)
@@ -70,6 +71,23 @@ class SettingsDialog(QDialog):
         self.zoom_to_focus.setChecked(get_zoom_to_focus())
         self.zoom_to_focus.toggled.connect(set_zoom_to_focus)
         root.addWidget(self.zoom_to_focus)
+        self.gpu_canvas = QCheckBox("GPU-accelerated canvas (OpenGL)")
+        self.gpu_canvas.setToolTip(
+            "Draw the canvas on the graphics card. Much smoother on most systems;\n"
+            "turn off if the canvas shows up blank or glitchy."
+        )
+        self.gpu_canvas.setChecked(get_gpu_canvas())
+        self.gpu_canvas.toggled.connect(self._set_gpu_canvas)
+        root.addWidget(self.gpu_canvas)
+        self.block_compositing = QCheckBox("Pause desktop effects while BoneRig is open")
+        self.block_compositing.setToolTip(
+            "Asks KDE's compositor to pause while this window is open — makes the canvas\n"
+            "many times smoother on slower graphics setups. Desktop effects and window\n"
+            "transparency come back as soon as BoneRig closes. No effect outside KDE/X11."
+        )
+        self.block_compositing.setChecked(get_block_compositing())
+        self.block_compositing.toggled.connect(self._set_block_compositing)
+        root.addWidget(self.block_compositing)
 
         button_row = QHBoxLayout()
         self.restore_btn = QPushButton("Restore Default")
@@ -87,10 +105,24 @@ class SettingsDialog(QDialog):
 
     def _restore_default(self) -> None:
         self.zoom_to_focus.setChecked(False)
+        self.gpu_canvas.setChecked(True)
+        self.block_compositing.setChecked(True)
         if DEFAULT_THEME_ID in self._ids:
             self.theme_list.setCurrentRow(self._ids.index(DEFAULT_THEME_ID))
         else:
             self._apply(DEFAULT_THEME_ID)
+
+    def _set_gpu_canvas(self, enabled: bool) -> None:
+        set_gpu_canvas(enabled)
+        canvas = getattr(self.parent(), "canvas", None)
+        if canvas is not None:
+            canvas.set_gpu_rendering(enabled)
+
+    def _set_block_compositing(self, enabled: bool) -> None:
+        set_block_compositing(enabled)
+        editor = self.parent()
+        if hasattr(editor, "apply_block_compositing"):
+            editor.apply_block_compositing(enabled)
 
     def _apply(self, theme_id: str) -> None:
         theme_mod.apply_theme(theme_id)

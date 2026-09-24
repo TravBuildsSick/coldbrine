@@ -4,7 +4,7 @@ from PySide6.QtWidgets import QHBoxLayout, QPushButton, QWidget
 from .. import theme as theme_mod
 from .tools import Tool
 
-_LABELS = {Tool.SELECT: "Select", Tool.BONE: "Bone", Tool.PIN: "Pin"}
+_LABELS = {Tool.SELECT: "Select", Tool.MARQUEE: "Box", Tool.BONE: "Bone", Tool.PIN: "Pin"}
 
 
 class ToolPalette(QWidget):
@@ -19,7 +19,7 @@ class ToolPalette(QWidget):
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(2)
         self._buttons: dict[Tool, QPushButton] = {}
-        for tool in (Tool.SELECT, Tool.BONE, Tool.PIN):
+        for tool in _LABELS:
             btn = QPushButton(_LABELS[tool])
             btn.setCheckable(True)
             btn.clicked.connect(lambda _checked, t=tool: self._choose(t))

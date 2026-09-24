@@ -26,6 +26,12 @@ class FrameBorder:
 class Project:
     """A set of independent rigs, one of which is active (being edited).
 
+    There is one timeline for the whole project: every rig shares the same
+    frame count, fps and easing curve (see sync_timeline), and timeline
+    edits — Set, Clear, Solve, ranges, length — apply to every visible rig
+    together. Each rig still stores its own keyframes in its own Animation,
+    since pose data is per-skeleton; only the timeline itself is shared.
+
     One rig is the ordinary case, not a special mode: Project(skeleton=...,
     animation=...) builds a one-rig project exactly as before. The
     `skeleton` / `animation` properties alias the *active* rig — nearly
@@ -44,6 +50,7 @@ class Project:
         self.active_rig_id = active_rig_id if active_rig_id in self.rigs else rigs[0].id
         self.path = path
         self.frame = frame
+        self.sync_timeline()
 
     @property
     def active_rig(self) -> Rig:
@@ -71,7 +78,46 @@ class Project:
 
     def add_rig(self, rig: Rig) -> Rig:
         self.rigs[rig.id] = rig
+        self.sync_timeline()
         return rig
+
+    # -- the shared timeline ------------------------------------------------
+
+    def sync_timeline(self) -> None:
+        """Make every rig agree on the timeline: the active rig's fps and
+        easing curve (one shared EaseCurve object, so editing it edits it for
+        all), and the longest frame count any rig has — a rig brought in
+        with a longer animation grows the timeline rather than losing frames."""
+        source = self.active_rig.animation
+        count = max(r.animation.frame_count for r in self.rigs.values())
+        for rig in self.rigs.values():
+            anim = rig.animation
+            anim.frame_count = count
+            anim.fps = source.fps
+            anim.easing = source.easing
+
+    def timeline_rigs(self) -> list[Rig]:
+        """The rigs timeline edits act on: every visible one."""
+        return [r for r in self.rigs.values() if r.active]
+
+    def set_frames(self) -> set[int]:
+        """Frames that are Set on any visible rig."""
+        return {f for r in self.timeline_rigs() for f in r.animation.set_frames()}
+
+    def is_set(self, frame: int) -> bool:
+        return any(r.animation.is_set(frame) for r in self.timeline_rigs())
+
+    def set_frame_count(self, count: int) -> None:
+        """Resize every rig's timeline; keyframes past the new end are dropped."""
+        for rig in self.rigs.values():
+            anim = rig.animation
+            anim.frame_count = count
+            for f in [f for f in anim.poses if f >= count]:
+                del anim.poses[f]
+
+    def set_fps(self, fps: float) -> None:
+        for rig in self.rigs.values():
+            rig.animation.fps = fps
 
     def followers_of(self, rig_id: str) -> list[Rig]:
         """Active rigs whose Attachment targets `rig_id`. A hidden follower

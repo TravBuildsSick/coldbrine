@@ -42,15 +42,19 @@ class Skeleton:
         self.add_bone(bone)
         return bone
 
-    def spawn_child_bone(self, pivot_id: str, length: float|None=None, rotation: float|None=None) -> Bone|None:
+    def spawn_child_bone(self, pivot_id: str, length: float|None=None, rotation: float|None=None,
+                         end_xy: tuple[float,float]|None=None) -> Bone|None:
         if pivot_id not in self.pivots:
             return None
         owners = self.bones_for_pivot(pivot_id)
         owner = next((b for b in owners if b.end_pivot_id == pivot_id), owners[0] if owners else None)
-        length = owner.length if length is None else length
-        rotation = owner.rotation if rotation is None else rotation
         pivot = self.pivots[pivot_id]
-        end_xy = (pivot.x + cos(radians(rotation)) * length, pivot.y + sin(radians(rotation)) * length)
+        if end_xy is None:
+            if owner is None and (length is None or rotation is None):
+                return None
+            length = owner.length if length is None else length
+            rotation = owner.rotation if rotation is None else rotation
+            end_xy = (pivot.x + cos(radians(rotation)) * length, pivot.y + sin(radians(rotation)) * length)
         return self.create_bone(pivot.position, end_xy, parent_id=owner.id if owner else None, start_pivot_id=pivot_id)
 
     def remove_bone(self, bone_id: str) -> None:

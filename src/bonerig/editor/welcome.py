@@ -1,10 +1,11 @@
 from __future__ import annotations
 from pathlib import Path
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
+from PySide6.QtWidgets import (QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
     QPushButton, QVBoxLayout, QWidget)
 from ..project.recent import recent_paths
 from .. import theme as theme_mod
+from .file_browser import PROJECT_FILTERS, get_open_path
 
 
 class WelcomeWindow(QWidget):
@@ -56,9 +57,9 @@ class WelcomeWindow(QWidget):
         self._recent_lbl.setStyleSheet(f"color: {theme_mod.ION_HEX}; font-weight: 600;")
 
     def _open_dialog(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Open BoneRig Project", "", "BoneRig JSON (*.json)")
+        path = get_open_path(self, "Open Project", "project", PROJECT_FILTERS)
         if path:
-            self.open_requested.emit(path)
+            self.open_requested.emit(str(path))
 
     def _open_recent(self, item: QListWidgetItem) -> None:
         path = item.data(Qt.UserRole)

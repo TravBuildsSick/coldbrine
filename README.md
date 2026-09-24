@@ -1,23 +1,46 @@
 # BoneRig
 
-Python-first 2D bone rigging editor.
+Python-first 2D bone rigging and animation editor.
 
 ## Current scope
 
 - Launches into a **welcome page** (New / Open / recent projects); opening a project resumes it in the editor.
-- Edit mode for building and editing a skeleton. Animate mode exists as a deliberate, locked placeholder.
+- **Edit mode** for building a skeleton, **Animate mode** for posing it and building an animation (see below). Structural edits (bones, pivots, images, groups, pins) only happen in Edit mode; Animate mode is pose-only.
 - Bones have two first-class pivots, a fixed length (never stretched by dragging), rotation, and hierarchy.
 - Joints are elastic: each pivot has a "give" that lets it drift from where the rigid bones would place it, easing toward a natural limit. A bone can be marked **Rigid** to remove all give.
 - **Anchor** a bone so it only ever moves when you drag it directly — pulls from elsewhere in the rig never touch it.
 - **Bone groups ("folders")**: organize bones into a named group in the tree; locking a group fuses its bones into one rigid unit — dragging any member carries the rest of the group along.
 - Pivots can be pinned to another pivot, or pinned onto a sliding point along another bone (with a **Slide on bone** control in the inspector to move that point afterward) — or merged into an existing pivot.
-- **Duplicate** a selection of bones/pivots/images as a detached copy with fresh names; **Flip H / Flip V** mirrors a selection about its own bounding box.
-- PNG attachments are free-floating layers until bound to ≥2 pivots, at which point they track and scale with those joints. Each image gets a unique display name, has independent **Scale X / Scale Y** and **Flip H / Flip V** while free (baked in permanently, even after attaching), and shows up in the left tree's asset list.
-- Attaching an image is inspector-driven: pick how many attachment points, choose a pivot per dropdown, hit Attach; attached pivots list with a small edit icon to jump to editing that pivot's position.
-- **Save Rig… / Import Rig…**: export a bone selection (optionally bundling its attached PNGs into a sidecar folder) and graft it back into any project with fresh IDs.
-- Projects serialize to JSON (`project/serializer.py`), versioned and legacy-tolerant.
+- **Box select** (marquee): drag a rectangle to select every bone (or, failing that, every pivot) fully enclosed by it; Shift/Ctrl adds to the current selection. Available in both Edit and Animate mode.
+- **Duplicate** a selection of bones/pivots/images as a detached copy with fresh names; **Flip H / Flip V** (`H` / `V`) mirrors a selection (or the selected image) about its own bounding box.
+- PNG attachments are free-floating layers until bound to ≥2 pivots, at which point they track and scale with those joints. Each image gets a unique display name, has independent **Scale X / Scale Y** and **Flip H / Flip V** while free (baked in permanently, even after attaching), and shows up in the left tree's asset list. The inspector prefills likely attachment points by looking at which pivots actually sit under the image.
+- **Multiple rigs per project**: add a new empty rig, duplicate one (animation included), or add every rig out of another rig/project file — each gets fresh IDs, so the same file can be added repeatedly. **Fuse** permanently merges one rig into another at a chosen pivot pair; **Attach** (Shift-drag a pivot onto another rig's pivot in Animate mode) makes one rig follow another from that frame on, until dragged away again.
+- **Save Rig… / Add Rig from File… / Save Selected Bones as Rig… / Merge Rig File into Active Rig…**: save a whole rig (skeleton + animation, optionally bundling its attached PNGs) or just a bone selection, and bring rig/project files back in as new rigs or grafted into the active one, always with fresh IDs.
+- **Limbs**: save a reusable bone/pivot/image subtree with a mount pivot, optionally carrying recorded **Motions** that replay in the limb's own local frame regardless of where it ends up mounted (see `ANIMATE_MVP_SPEC.md` for the full mechanism).
+- Projects serialize to JSON (`project/serializer.py`), versioned and legacy-tolerant; files are written atomically (temp file + rename) so a crash mid-save can't corrupt them. Unsaved changes are tracked by content, with a save/discard/cancel prompt before New, Open, or closing the window.
+- A themed, in-app **file browser** replaces the OS file dialogs everywhere (open/save/import/export): places sidebar (standard folders, current project folder, recently-used folders), breadcrumbs, list/thumbnail views, and a preview pane that shows PNGs and summarizes BoneRig JSON files before you open them.
 
-Animation evaluation, IK, keyframes, skin deformation, and the Rust backend are intentionally **not implemented yet**.
+### Animate mode
+
+- **One timeline for the whole project**: every rig shares the same length, FPS and easing curve, and timeline edits (Set, Clear, Solve, copy/paste, clearing/removing frame ranges, changing the length) apply to every visible rig at once. Each rig still keeps its own keyframes, so a rig added from a file with a longer animation simply grows the timeline.
+- The timeline holds a fixed number of frames, each either **Set** (has a committed pose) or empty. Any frame can be scrubbed to and posed by hand at any time — there's no requirement to use Solve.
+- **Solve(A, B)**: mark a Set frame as the Solve start (right-click → "Mark as Solve start"), then right-click a second Set frame → "Solve to this frame" to fill in every frame between them by easing from A's pose to B's. Chain adjacent Solves to build a longer animation, or span a wide gap in one call. While a Solve pair is pending, everything except pan/zoom/scrubbing and canceling is locked, so the pose can't be left ambiguous mid-edit.
+- **Easing curves** shape Solve's in-between pacing — a global curve (used everywhere) or a scoped one (this Solve only).
+- **Onion skinning** ghosts nearby frames on the canvas so you can see motion while posing.
+- **Copy/Paste Frames** (`Ctrl+C` / `Ctrl+V`): copy the current frame or a selected range (gaps included, every visible rig) and paste it starting at the playhead, growing the timeline if needed.
+- **FPS** control on the timeline sets both playback and export speed.
+- **Export**: WebP (alpha channel preserved) or MP4 (solid background baked in). Only bound image layers render — bones, pivots and handles are editor-only chrome and never appear in output.
+
+## Performance
+
+On some X11 setups (seen with an older NVIDIA card on the legacy 470 driver, KWin 6, and a large/high-res screen), the desktop compositor makes every canvas repaint cost roughly 100 ms regardless of what's being drawn, which slows dragging to a few frames a second. Two settings address this (Settings…, both on by default):
+
+- **GPU-accelerated canvas (OpenGL)** — draws the canvas via `QOpenGLWidget` (4× multisampled) instead of Qt's software rasterizer. Falls back to software drawing automatically on headless platforms (no effect on the test suite). Toggling it applies immediately, no restart needed.
+- **Pause desktop effects while BoneRig is open** — sets KWin's `_KDE_NET_WM_BLOCK_COMPOSITING` hint (via `libX11` through `ctypes`, no extra dependency) so the compositor suspends itself while the window is open and resumes automatically when it closes. X11/KWin only; other window managers and platforms ignore it harmlessly. This affects the whole desktop while BoneRig is open (blur/transparency/etc. pause too) — turn it off to keep those and rely on the GPU canvas alone.
+
+Measured together on the setup above: about 4 fps (freezes up to ~3s) before, 42–45 fps after. See `apply_block_compositing` in `editor/editor.py`, `set_gpu_rendering` in `viewport/canvas.py`, and `x11.py`.
+
+Animation evaluation beyond Solve's linear/eased in-betweening, IK, skin deformation, and the Rust backend are intentionally **not implemented yet**.
 
 ## Run
 
@@ -38,18 +61,24 @@ uv run pytest   # model-layer tests (no GUI)
 
 ## Controls
 
-- **Select**: click bones/pivots; drag free pivots or bones (the rig flexes at its joints; length never stretches).
-- **Bone**: drag on empty canvas to create a bone.
+**Tools** (toolbar): **Select**, **Box** (marquee), **Bone**, **Pin** — Bone and Pin are Edit-mode only; Select and Box work in both modes.
+
+- **Select**: click bones/pivots; drag free pivots or bones (the rig flexes at its joints; length never stretches). In Animate mode, Shift-drag a pivot to move the whole rig rigidly (for Attach — see above); a Shift-click that never moves just toggles the pivot into the selection instead.
+- **Box**: drag a rectangle to select everything fully inside it (bones take priority over pivots). Shift/Ctrl adds to the existing selection.
+- **Bone**: click to place a bone's start (snaps onto an existing pivot under the cursor), click again to place its end — each further click continues the chain from the last bone placed. Right-click or `Esc`/`Enter` ends the chain.
 - **Pin**: click a pivot, then click another pivot to pin them together — or click a bone to pin the first pivot onto a sliding point along that bone (it can swing there while both bones stay rigid). Select the pinned pivot afterward to fine-tune its position with **Slide on bone** in the inspector.
-- **Import PNG**: bring a transparent PNG into the scene as a free layer (shows up under "— assets —" in the tree, with a name that's kept unique). Adjust **Scale X / Scale Y** and **Flip H / Flip V** while it's free, then select ≥2 joints via the inspector's attachment-point dropdowns and hit **Attach** — the image then tracks those joints and scales when bone lengths change.
+- **Import PNG**: bring a transparent PNG into the scene as a free layer (shows up under "— assets —" in the tree, with a name that's kept unique). Adjust **Scale X / Scale Y** and **Flip H / Flip V** while it's free, then select ≥2 joints via the inspector's attachment-point dropdowns (prefilled with a guess) and hit **Attach** — the image then tracks those joints and scales when bone lengths change.
 - **Length handle**: the pink dot just past a bone's end. Drag it to move the joint and resize the bone (hidden when the bone is Rigid or in a fused/locked group).
 - **Rigid** (inspector): locks a bone's length so joints on it never drift.
 - **Anchor** (inspector): the bone only moves when you drag it directly — other bones tugging on the rig never move it.
 - **Group / Ungroup** (toolbar): fold selected bones into a named folder; the inspector's **Fuse group** checkbox locks them into one rigid unit.
 - **Duplicate** (toolbar, `Ctrl+D`): copy the selected bones/pivots/image as a detached, renamed copy, offset slightly.
-- **Flip H / Flip V** (toolbar): mirror the selected bones/pivots about their own bounding box.
-- **Save Rig… / Import Rig…** (toolbar): export selected bones (optionally with their attached PNGs) to a reusable rig file; import grafts one into the current project.
-- **Ctrl+click**: add bones/pivots to the selection (a bone group drags rigidly).
+- **Flip H / Flip V** (`H` / `V`): mirror the selected bones/pivots, or the selected image, about its own bounding box.
+- **Spawn child bone** (`Shift+S`): add a new bone from the selected pivot, continuing that bone's length/rotation.
+- **Solve** (`S`): with a Set frame selected, marks it as the Solve start; press again on another Set frame to Solve between them, or to cancel a pending start. See "Animate mode" above.
+- **Detach rig** (`Shift+D`): stop the active rig following whatever it's attached to, from the current frame on.
+- **Copy / Paste Frames** (`Ctrl+C` / `Ctrl+V`): see "Animate mode" above.
+- **Ctrl/Shift-click**: add bones/pivots to the selection (a bone group drags rigidly; Shift-click can mix bones and pivots together).
 - **Ctrl+Z**: undo. **Del**: delete selected.
 - **Mouse wheel**: zoom. **Middle mouse**: pan.
-- **Ctrl+S**: save. **Ctrl+O**: open.
+- **Ctrl+S**: save. **Ctrl+Shift+S** (Save As…). **Ctrl+O**: open.

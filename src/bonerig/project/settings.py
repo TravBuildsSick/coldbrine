@@ -5,6 +5,8 @@ from ..theme_presets import DEFAULT_THEME_ID, THEMES
 _THEME_KEY = "theme_id"
 _ZOOM_TO_FOCUS_KEY = "zoom_to_focus"
 _SHOW_FRAME_BORDER_KEY = "show_frame_border"
+_GPU_CANVAS_KEY = "gpu_canvas"
+_BLOCK_COMPOSITING_KEY = "block_compositing"
 
 
 def get_theme_id() -> str:
@@ -35,3 +37,19 @@ def get_show_frame_border() -> bool:
 
 def set_show_frame_border(show: bool) -> None:
     QSettings().setValue(_SHOW_FRAME_BORDER_KEY, show)
+
+
+def get_gpu_canvas() -> bool:
+    return QSettings().value(_GPU_CANVAS_KEY, True, type=bool)
+
+
+def set_gpu_canvas(enabled: bool) -> None:
+    QSettings().setValue(_GPU_CANVAS_KEY, enabled)
+
+
+def get_block_compositing() -> bool:
+    return QSettings().value(_BLOCK_COMPOSITING_KEY, True, type=bool)
+
+
+def set_block_compositing(enabled: bool) -> None:
+    QSettings().setValue(_BLOCK_COMPOSITING_KEY, enabled)

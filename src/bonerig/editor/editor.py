@@ -2,16 +2,18 @@ from __future__ import annotations
 import copy
 import dataclasses
 from pathlib import Path
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPointF, Qt, QTimer
 from PySide6.QtGui import QAction, QCursor, QKeySequence
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFileDialog, QFormLayout, QGroupBox,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFormLayout, QGroupBox,
     QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
-    QProgressDialog, QPushButton,
+    QProgressDialog, QPushButton, QScrollArea,
     QDoubleSpinBox, QCheckBox, QSpinBox, QSplitter, QTreeWidget, QTreeWidgetItem, QTreeWidgetItemIterator,
     QVBoxLayout, QWidget)
 from .. import theme as theme_mod
 from .animate_mode import AnimateMode
 from .edit_mode import EditMode
+from .file_browser import (LIMB_FILTERS, RIG_OR_PROJECT_FILTERS, MP4_FILTERS, PNG_FILTERS, PROJECT_FILTERS, RIG_FILTERS, WEBP_FILTERS,
+    get_open_path, get_open_paths, get_save_path, safe_filename)
 from .hover_card import HoverCard
 from .mode_toggle import ModeToggle
 from .selection import Selection
@@ -33,8 +35,10 @@ from ..model import (
 from ..project.project import Project
 from ..project.project import FrameBorder
 from ..project.recent import add_recent
-from ..project.settings import get_show_frame_border, set_show_frame_border
-from ..project.serializer import load_limb, load_project, load_rig, save_limb, save_project, save_rig
+from ..project.settings import get_block_compositing, get_show_frame_border, set_show_frame_border
+from ..x11 import set_block_compositing
+from ..project.serializer import (clone_rig, load_limb, load_project, load_rig, load_rigs, project_snapshot,
+    save_limb, save_project, save_rig, save_rig_file)
 from ..viewport.canvas import RigCanvas
 
 
@@ -44,9 +48,6 @@ class EditorWindow(QMainWindow):
         self.setWindowTitle("BoneRig")
         self.resize(1400, 900)
         self.project = Project(skeleton=Skeleton())
-        # Non-native so QFileDialog inherits the app's dark stylesheet instead
-        # of the OS's own (often GTK) file picker chrome.
-        self._dlg_options = QFileDialog.Option.DontUseNativeDialog
         self.selection = Selection()
         self.mode = EditMode()
         self.tool = Tool.SELECT
@@ -75,6 +76,11 @@ class EditorWindow(QMainWindow):
         self._lockable_actions: list[QAction] = []
         self._build_ui()
         self._refresh_all()
+        self._mark_saved()
+        self.apply_block_compositing(get_block_compositing())
+        self._title_timer = QTimer(self)
+        self._title_timer.timeout.connect(self._update_title)
+        self._title_timer.start(1000)
 
     def _section_label(self, text: str) -> QLabel:
         label = QLabel(text)
@@ -242,13 +248,17 @@ class EditorWindow(QMainWindow):
         self._add_action(file_menu, "New", self.new_project)
         self._add_action(file_menu, "Open…", self.open_project).setShortcut(QKeySequence.Open)
         self._add_action(file_menu, "Save", self.save_project).setShortcut(QKeySequence.Save)
+        self._add_action(file_menu, "Save As…", self.save_project_as).setShortcut(QKeySequence.SaveAs)
         file_menu.addSeparator()
         self._add_action(file_menu, "Import PNG…", self.import_image)
         file_menu.addSeparator()
-        self._add_action(file_menu, "Save Rig…", self.save_rig_dialog)
-        self._add_action(file_menu, "Import Rig…", self.import_rig_dialog)
         self._add_action(file_menu, "New Rig", self.new_rig)
-        self._add_action(file_menu, "Import Rig as New Rig…", self.import_rig_as_new_rig_dialog)
+        self._add_action(file_menu, "Add Rig from File…", self.import_rig_as_new_rig_dialog)
+        self._add_action(file_menu, "Duplicate Rig", self.duplicate_rig)
+        self._add_action(file_menu, "Save Rig…", self.save_rig_dialog)
+        self._add_action(file_menu, "Save Selected Bones as Rig…", self.save_selection_as_rig_dialog)
+        self._add_action(file_menu, "Merge Rig File into Active Rig…", self.import_rig_dialog)
+        file_menu.addSeparator()
         self._add_action(file_menu, "Save Limb…", self.save_limb_dialog)
         self._add_action(file_menu, "Import Limb…", self.import_limb_dialog)
         file_menu.addSeparator()
@@ -262,6 +272,14 @@ class EditorWindow(QMainWindow):
         self.undo_action.setShortcut(QKeySequence.Undo)
         self.duplicate_action = self._add_action(edit_menu, "Duplicate", self.duplicate_selected)
         self.duplicate_action.setShortcut("Ctrl+D")
+        edit_menu.addSeparator()
+        self.copy_frames_action = self._add_action(edit_menu, "Copy Frames", self.copy_frames)
+        self.copy_frames_action.setShortcut(QKeySequence.Copy)
+        self.paste_frames_action = self._add_action(edit_menu, "Paste Frames", self.paste_frames)
+        self.paste_frames_action.setShortcut(QKeySequence.Paste)
+        edit_menu.addSeparator()
+        self._add_action(edit_menu, "Flip Horizontal", lambda: self.flip_current("h")).setShortcut("H")
+        self._add_action(edit_menu, "Flip Vertical", lambda: self.flip_current("v")).setShortcut("V")
         edit_menu.addSeparator()
         self._add_action(edit_menu, "Frame Border…", self.edit_frame_border)
         self._add_action(edit_menu, "Settings…", self.open_settings_dialog)
@@ -347,8 +365,20 @@ class EditorWindow(QMainWindow):
         self.rig_detach_btn = QPushButton("Detach from this frame")
         self.rig_detach_btn.setToolTip("Stop following the target rig from the current frame on (Shift+D)")
         self.rig_detach_btn.clicked.connect(self.detach_rig)
+        self.rig_add_btn = QPushButton("Add from File…")
+        self.rig_add_btn.setToolTip("Load a rig or project file as new rig(s) — the same file can be added any number of times")
+        self.rig_add_btn.clicked.connect(self.import_rig_as_new_rig_dialog)
+        self.rig_duplicate_btn = QPushButton("Duplicate")
+        self.rig_duplicate_btn.setToolTip("Copy the selected rig, animation included")
+        self.rig_duplicate_btn.clicked.connect(self.duplicate_rig)
+        rig_buttons = QWidget()
+        rig_buttons_layout = QHBoxLayout(rig_buttons)
+        rig_buttons_layout.setContentsMargins(0, 0, 0, 0)
+        for b in (self.rig_add_btn, self.rig_duplicate_btn, self.rig_delete_btn):
+            rig_buttons_layout.addWidget(b)
+        self.rig_delete_btn.setText("Delete")
         rig_form.addRow(self.rig_list)
-        rig_form.addRow(self.rig_delete_btn)
+        rig_form.addRow(rig_buttons)
         rig_form.addRow("Follows", self.rig_attach_label)
         rig_form.addRow(self.rig_detach_btn)
         right_layout.addWidget(self.rig_box)
@@ -499,7 +529,16 @@ class EditorWindow(QMainWindow):
         self.actions_box.setVisible(False)
 
         right_layout.addStretch()
-        splitter.addWidget(right)
+        # Scrolls instead of growing: the inspector's height depends on the
+        # selection, and as a plain widget its minimum height became the
+        # window's, pushing the timeline off-screen.
+        right_scroll = QScrollArea()
+        right_scroll.setWidget(right)
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        right_scroll.setFrameShape(QScrollArea.NoFrame)
+        right_scroll.setFixedWidth(360 + right_scroll.verticalScrollBar().sizeHint().width())
+        splitter.addWidget(right_scroll)
         splitter.setSizes([240, 900, 280])
 
         self.statusBar().showMessage("Edit mode · Select tool")
@@ -513,6 +552,9 @@ class EditorWindow(QMainWindow):
         self.timeline.clear_requested.connect(self._clear_pose)
         self.timeline.play_toggled.connect(self._play_toggled)
         self.timeline.frame_count_changed.connect(self._set_frame_count)
+        self.timeline.fps_changed.connect(self._set_fps)
+        self.timeline.copy_requested.connect(self.copy_frames)
+        self.timeline.paste_requested.connect(self.paste_frames)
         self.timeline.frames_clear_requested.connect(self._clear_frame_range)
         self.timeline.frames_remove_requested.connect(self._remove_frame_range)
         self.timeline.onion_skin_toggled.connect(self._onion_skin_toggled)
@@ -533,14 +575,9 @@ class EditorWindow(QMainWindow):
         self.py_spin.valueChanged.connect(self._apply_pivot_inspector)
         self.elasticity_spin.valueChanged.connect(self._apply_pivot_inspector)
 
-        save = QAction(self)
-        save.setShortcut("Ctrl+S")
-        save.triggered.connect(self.save_project)
-        self.addAction(save)
-        open_action = QAction(self)
-        open_action.setShortcut("Ctrl+O")
-        open_action.triggered.connect(self.open_project)
-        self.addAction(open_action)
+        # Ctrl+S / Ctrl+O live on the File menu actions only — a second
+        # window-level QAction with the same key makes Qt treat the shortcut
+        # as ambiguous, and then neither fires.
         spawn_child = QAction(self)
         spawn_child.setShortcut("Shift+S")
         spawn_child.triggered.connect(self.spawn_child_bone)
@@ -556,7 +593,23 @@ class EditorWindow(QMainWindow):
         detach_rig.setShortcut("Shift+D")
         detach_rig.triggered.connect(self.detach_rig)
         self.addAction(detach_rig)
-        self._lockable_actions.extend([save, open_action, spawn_child, detach_rig])
+        self._lockable_actions.extend([spawn_child, detach_rig])
+        self._apply_shortcut_tips()
+
+    def _apply_shortcut_tips(self) -> None:
+        """Buttons that have a keyboard shortcut show just that key on hover."""
+        tips = {
+            "Del": (self.action_delete_btn,),
+            "H": (self.action_flip_h_btn, self.flip_h_btn),
+            "V": (self.action_flip_v_btn, self.flip_v_btn),
+            "Shift+S": (self.spawn_child_btn,),
+            "Shift+D": (self.rig_detach_btn,),
+            QKeySequence(QKeySequence.Copy).toString(QKeySequence.NativeText): (self.timeline.copy_btn,),
+            QKeySequence(QKeySequence.Paste).toString(QKeySequence.NativeText): (self.timeline.paste_btn,),
+        }
+        for key, buttons in tips.items():
+            for button in buttons:
+                button.setToolTip(key)
 
     def _add_action(self, menu: QMenu, text: str, callback) -> QAction:
         action = QAction(text, self)
@@ -593,7 +646,7 @@ class EditorWindow(QMainWindow):
         self.canvas.rebuild()
         self.canvas.update()
         self.tool_palette.set_enabled_tools(
-            {t for t in (Tool.SELECT, Tool.BONE, Tool.PIN) if mode.can_use(t)}
+            {t for t in Tool if mode.can_use(t)}
         )
         if not mode.can_use(self.tool):
             self.set_tool(Tool.SELECT)
@@ -602,7 +655,7 @@ class EditorWindow(QMainWindow):
 
     def set_tool(self, tool: Tool) -> None:
         if not self.mode.can_use(tool):
-            self.statusBar().showMessage("Only the Select tool is available in Animate mode.")
+            self.statusBar().showMessage("Only the Select and Box tools are available in Animate mode.")
             return
         self.tool = tool
         self.canvas.tool = tool
@@ -671,40 +724,117 @@ class EditorWindow(QMainWindow):
         self.statusBar().showMessage("Deleted")
 
     def new_project(self) -> None:
+        if not self._confirm_discard("starting a new project"):
+            return
         self.project = Project(skeleton=Skeleton())
         self.selection.clear()
         self._undo_stack.clear()
         self._update_undo_action()
         self._refresh_all()
+        self._mark_saved()
 
     def open_project(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Open BoneRig Project", "", "BoneRig JSON (*.json)", options=self._dlg_options
-        )
+        if not self._confirm_discard("opening another project"):
+            return
+        path = get_open_path(self, "Open Project", "project", RIG_OR_PROJECT_FILTERS, project_dir=self._project_dir())
         if path:
             self.load_path(path)
 
-    def load_path(self, path) -> None:
-        self.project = load_project(Path(path))
+    def load_path(self, path) -> bool:
+        path = Path(path)
+        try:
+            project = load_project(path)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Couldn't open file", str(exc))
+            return False
+        self.project = project
         self.selection.clear()
         self._undo_stack.clear()
         self._update_undo_action()
-        add_recent(str(Path(path)))
         self._refresh_all()
-        self.statusBar().showMessage(f"Opened {Path(path).name}")
+        self._mark_saved()
+        if project.path:
+            add_recent(str(path))
+            self.statusBar().showMessage(f"Opened {path.name}")
+        else:
+            self.statusBar().showMessage(f"Opened rig {path.name} as a new project — Save will ask where to keep it")
+        return True
+
+    # -- unsaved changes ----------------------------------------------------
+    # Compared by content (the exact JSON a save would write) rather than
+    # flagged at every edit site: poses, fps, rig visibility etc. change
+    # through too many paths for a dirty flag to stay honest.
+
+    def _mark_saved(self) -> None:
+        self._saved_snapshot = project_snapshot(self.project)
+        self._update_title()
+
+    def _is_dirty(self) -> bool:
+        return project_snapshot(self.project) != getattr(self, "_saved_snapshot", None)
+
+    def _update_title(self) -> None:
+        dirty = self._is_dirty()
+        title = f"{'• ' if dirty else ''}{self.project.name} — BoneRig"
+        if self.windowTitle() != title:
+            self.setWindowTitle(title)
+
+    def _confirm_discard(self, doing: str) -> bool:
+        """True if it's fine to throw the current project away: it's saved,
+        the user saved it now, or chose to discard it."""
+        if not self._is_dirty():
+            return True
+        answer = QMessageBox.question(
+            self, "Unsaved changes",
+            f"“{self.project.name}” has unsaved changes. Save them before {doing}?",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save,
+        )
+        if answer == QMessageBox.Save:
+            self.save_project()
+            return not self._is_dirty()
+        return answer == QMessageBox.Discard
+
+    def closeEvent(self, event) -> None:
+        if self._confirm_discard("closing"):
+            event.accept()
+        else:
+            event.ignore()
+
+    def apply_block_compositing(self, block: bool) -> None:
+        """See x11.py — pauses KWin's compositor while this window is open,
+        which is what makes the canvas fast on compositing-bound setups."""
+        if QApplication.platformName() == "xcb":
+            set_block_compositing(int(self.winId()), block)
+
+    def _project_dir(self) -> Path | None:
+        return self.project.path.parent if self.project.path else None
+
+    def _default_filename(self, name: str, fallback: str, ext: str) -> str:
+        return safe_filename(name, fallback) + ext
 
     def save_project(self) -> None:
-        path = self.project.path
-        if not path:
-            selected, _ = QFileDialog.getSaveFileName(
-                self, "Save BoneRig Project", "character.json", "BoneRig JSON (*.json)", options=self._dlg_options
-            )
-            if not selected:
-                return
-            path = Path(selected)
+        if not self.project.path:
+            self.save_project_as()
+            return
+        self._write_project(self.project.path)
+
+    def save_project_as(self) -> None:
+        path = get_save_path(
+            self, "Save Project As" if self.project.path else "Save Project", "project", PROJECT_FILTERS,
+            self._default_filename(self.project.name, "character", ".json"),
+            start_dir=self._project_dir(), project_dir=self._project_dir(),
+        )
+        if path:
+            self._write_project(path)
+
+    def _write_project(self, path: Path) -> None:
+        try:
+            save_project(self.project, path)
+        except OSError as exc:
+            QMessageBox.warning(self, "Save failed", f"Couldn't save to {path}:\n{exc}")
+            return
         self.project.path = path
-        save_project(self.project, path)
         add_recent(str(path))
+        self._mark_saved()
         self.statusBar().showMessage(f"Saved {path}")
 
     def duplicate_selected(self) -> None:
@@ -730,6 +860,12 @@ class EditorWindow(QMainWindow):
         else:
             self._refresh_all()
         self.statusBar().showMessage("Duplicated selection")
+
+    def flip_current(self, axis: str) -> None:
+        if self.selection.image_id:
+            self.flip_image(axis)
+        else:
+            self.flip_selected(axis)
 
     def flip_selected(self, axis: str) -> None:
         if not self.mode.allows_structure_changes:
@@ -837,12 +973,43 @@ class EditorWindow(QMainWindow):
                 widget.update()
 
     def save_rig_dialog(self) -> None:
+        """Save the whole active rig — skeleton, images and its animation —
+        so it can be added back into any project, as many times as wanted."""
+        rig = self.project.active_rig
+        if not rig.skeleton.bones:
+            self.statusBar().showMessage("This rig has no bones to save yet")
+            return
+        selected = get_save_path(
+            self, f"Save Rig “{rig.skeleton.name}”", "rig", RIG_FILTERS,
+            self._default_filename(rig.skeleton.name, "rig", ".json"),
+            start_dir=self._project_dir(), project_dir=self._project_dir(),
+        )
+        if not selected:
+            return
+        include = False
+        if rig.skeleton.images:
+            include = QMessageBox.question(
+                self, "Save Rig", "Bundle the rig's images alongside the rig file?"
+            ) == QMessageBox.Yes
+        try:
+            missing = save_rig_file(rig, selected, include)
+        except OSError as exc:
+            QMessageBox.warning(self, "Save failed", f"Couldn't save to {selected}:\n{exc}")
+            return
+        msg = f"Saved rig '{rig.skeleton.name}' to {selected.name}"
+        if missing:
+            msg += f" — could not copy: {', '.join(missing)}"
+        self.statusBar().showMessage(msg)
+
+    def save_selection_as_rig_dialog(self) -> None:
         bone_ids = list(self.selection.bone_ids)
         if not bone_ids:
             self.statusBar().showMessage("Select one or more bones to save as a rig")
             return
-        selected, _ = QFileDialog.getSaveFileName(
-            self, "Save Rig", "rig.json", "BoneRig Rig (*.json)", options=self._dlg_options
+        selected = get_save_path(
+            self, "Save Rig", "rig", RIG_FILTERS,
+            self._default_filename(self.project.skeleton.name, "rig", ".json"),
+            start_dir=self._project_dir(), project_dir=self._project_dir(),
         )
         if not selected:
             return
@@ -852,7 +1019,11 @@ class EditorWindow(QMainWindow):
             include = QMessageBox.question(
                 self, "Save Rig", "Bundle the attached images alongside the rig file?"
             ) == QMessageBox.Yes
-        missing = save_rig(self.project.skeleton, Path(selected), bone_ids, include)
+        try:
+            missing = save_rig(self.project.skeleton, Path(selected), bone_ids, include)
+        except OSError as exc:
+            QMessageBox.warning(self, "Save failed", f"Couldn't save to {selected}:\n{exc}")
+            return
         msg = f"Saved rig to {Path(selected).name}"
         if missing:
             msg += f" — could not copy: {', '.join(missing)}"
@@ -861,12 +1032,15 @@ class EditorWindow(QMainWindow):
     def import_rig_dialog(self) -> None:
         if not self.mode.allows_structure_changes:
             return
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Import Rig", "", "BoneRig Rig (*.json)", options=self._dlg_options
-        )
+        path = get_open_path(self, "Merge Rig File into Active Rig", "rig", RIG_OR_PROJECT_FILTERS,
+                             accept_label="Merge", start_dir=self._project_dir(), project_dir=self._project_dir())
         if not path:
             return
-        pivots, bones, images = load_rig(Path(path))
+        try:
+            pivots, bones, images = load_rig(Path(path))
+        except ValueError as exc:
+            QMessageBox.warning(self, "Couldn't import rig", str(exc))
+            return
         if not bones:
             self.statusBar().showMessage("That file has no bones to import")
             return
@@ -921,8 +1095,10 @@ class EditorWindow(QMainWindow):
         name, ok = QInputDialog.getText(self, "Save Limb", "Limb name:", text="Limb")
         if not ok or not name.strip():
             return
-        selected, _ = QFileDialog.getSaveFileName(
-            self, "Save Limb", "limb.json", "BoneRig Limb (*.json)", options=self._dlg_options
+        selected = get_save_path(
+            self, f"Save Limb “{name.strip()}”", "limb", LIMB_FILTERS,
+            self._default_filename(name, "limb", ".json"),
+            start_dir=self._project_dir(), project_dir=self._project_dir(),
         )
         if not selected:
             return
@@ -945,7 +1121,12 @@ class EditorWindow(QMainWindow):
             include = QMessageBox.question(
                 self, "Save Limb", "Bundle the attached images alongside the limb file?"
             ) == QMessageBox.Yes
-        missing = save_limb(sk, Path(selected), limb, include)
+        try:
+            missing = save_limb(sk, Path(selected), limb, include)
+        except OSError as exc:
+            del sk.limbs[limb.id]
+            QMessageBox.warning(self, "Save failed", f"Couldn't save to {selected}:\n{exc}")
+            return
         msg = f"Saved limb '{limb.name}' to {Path(selected).name}"
         if missing:
             msg += f" — could not copy: {', '.join(missing)}"
@@ -954,12 +1135,15 @@ class EditorWindow(QMainWindow):
     def import_limb_dialog(self) -> None:
         if not self.mode.allows_structure_changes:
             return
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Import Limb", "", "BoneRig Limb (*.json)", options=self._dlg_options
-        )
+        path = get_open_path(self, "Import Limb", "limb", LIMB_FILTERS, accept_label="Import",
+                             start_dir=self._project_dir(), project_dir=self._project_dir())
         if not path:
             return
-        name, mount_id, joint_id, pivots, bones, images, motions = load_limb(Path(path))
+        try:
+            name, mount_id, joint_id, pivots, bones, images, motions = load_limb(Path(path))
+        except ValueError as exc:
+            QMessageBox.warning(self, "Couldn't import limb", str(exc))
+            return
         if not bones or mount_id is None or joint_id is None:
             self.statusBar().showMessage("That file has no usable limb data")
             return
@@ -1160,15 +1344,15 @@ class EditorWindow(QMainWindow):
         self.push_undo()
         start_frame = self._anim_frame
         insert_motion(sk, self.project.animation, limb, motion, start_frame)
+        self.project.sync_timeline()  # the motion may have run past the end
         self._apply_anim_frame(self._anim_frame)
         self._refresh_timeline()
         self.canvas.rebuild()
         self.statusBar().showMessage(f"Inserted '{motion.name}' at frame {start_frame}")
 
     def import_image(self) -> None:
-        paths, _ = QFileDialog.getOpenFileNames(
-            self, "Import PNG", "", "PNG Images (*.png *.PNG)", options=self._dlg_options
-        )
+        paths = get_open_paths(self, "Import PNG", "image", PNG_FILTERS, accept_label="Import",
+                               start_dir=self._project_dir(), project_dir=self._project_dir())
         if not paths:
             return
         self.push_undo()
@@ -1177,7 +1361,7 @@ class EditorWindow(QMainWindow):
         for i, path in enumerate(paths):
             # Stagger multi-file imports so they don't land stacked exactly on
             # top of one another and hide each other.
-            image = self.project.skeleton.add_image(path, centre.x() - 80 + i * 24, centre.y() - 80 + i * 24)
+            image = self.project.skeleton.add_image(str(path), centre.x() - 80 + i * 24, centre.y() - 80 + i * 24)
         self._refresh_all()
         self.select_image(image.id)
         if len(paths) == 1:
@@ -1204,6 +1388,42 @@ class EditorWindow(QMainWindow):
                     combo.setCurrentIndex(idx)
             self.attach_points_layout.addWidget(combo)
             self._attach_point_combos.append(combo)
+
+    def _suggest_attach_pivots(self, image) -> list[str]:
+        """Pivots to prefill Attach with for a free image: the joints lying
+        under it (on its opaque pixels if any are, else anywhere in its
+        bounds). With only one under it, the second guess is whichever of
+        that joint's bone neighbours sits nearest the image's centre. Just
+        a prefill — nothing attaches until the user clicks Attach."""
+        item = self.canvas.items.get(("image", image.id))
+        if item is None:
+            return []
+        sk = self.project.skeleton
+        bounds = item.mapToScene(item.boundingRect())
+        pixels = item.pixmap().toImage()
+        under, opaque = [], []
+        for pivot in sk.pivots.values():
+            if pivot.on_bone in sk.bones:
+                continue
+            at = QPointF(pivot.x, pivot.y)
+            if not bounds.containsPoint(at, Qt.OddEvenFill):
+                continue
+            under.append(pivot.id)
+            local = item.mapFromScene(at).toPoint()
+            if pixels.valid(local) and pixels.pixelColor(local).alpha() > 0:
+                opaque.append(pivot.id)
+        found = (opaque or under)[:6]
+        if len(found) != 1:
+            return found
+        pid = found[0]
+        neighbours = [b.end_pivot_id if b.start_pivot_id == pid else b.start_pivot_id
+                      for b in sk.bones_for_pivot(pid)]
+        neighbours = [n for n in dict.fromkeys(neighbours) if n in sk.pivots and n != pid]
+        if not neighbours:
+            return found
+        centre = bounds.boundingRect().center()
+        guess = min(neighbours, key=lambda n: (sk.pivots[n].x - centre.x()) ** 2 + (sk.pivots[n].y - centre.y()) ** 2)
+        return [pid, guess]
 
     def _rebuild_attached_points_list(self, image) -> None:
         while self.attached_points_layout.count():
@@ -1364,7 +1584,11 @@ class EditorWindow(QMainWindow):
         if bone_ids:
             # de-dupe while keeping order (folder + line rows share an id)
             seen = list(dict.fromkeys(bone_ids))
-            self.select_bones(seen, seen[-1])
+            self.selection.set_bones(seen, seen[-1])
+            if pivot_ids:
+                self.selection.pivot_ids = set(pivot_ids)
+                self.selection.pivot_id = pivot_ids[-1]
+            self._after_selection_change()
         elif pivot_ids:
             self.select_pivots(dict.fromkeys(pivot_ids))
         elif image_ids:
@@ -1377,10 +1601,9 @@ class EditorWindow(QMainWindow):
     def _sync_tree_selection(self) -> None:
         if self.selection.image_id:
             targets = {("image", self.selection.image_id)}
-        elif self.selection.pivot_ids:
-            targets = {("pivot", pid) for pid in self.selection.pivot_ids}
         else:
-            targets = {("bone", bid) for bid in self.selection.bone_ids}
+            targets = ({("pivot", pid) for pid in self.selection.pivot_ids}
+                       | {("bone", bid) for bid in self.selection.bone_ids})
         self.tree.blockSignals(True)
         self.tree.clearSelection()
         it = QTreeWidgetItemIterator(self.tree)
@@ -1475,12 +1698,16 @@ class EditorWindow(QMainWindow):
         skeleton = self.project.skeleton
         bone = skeleton.bones.get(self.selection.bone_id) if self.selection.bone_id else None
         single_pivot = len(self.selection.pivot_ids) == 1
-        pivot = skeleton.pivots.get(self.selection.pivot_id) if single_pivot else None
-        multi_pivots = len(self.selection.pivot_ids) >= 2
+        # Shift-click can mix bones and pivots; the bone inspector wins then,
+        # and the title counts the pivots riding along.
+        pivot = skeleton.pivots.get(self.selection.pivot_id) if single_pivot and not bone else None
+        multi_pivots = len(self.selection.pivot_ids) >= 2 and not bone
         image = skeleton.images.get(self.selection.image_id) if self.selection.image_id else None
         extra = len(self.selection.bone_ids) - 1
         if bone:
-            self.inspector.setTitle(f"Bone · {bone.name}" + (f"  (+{extra} more)" if extra > 0 else ""))
+            n_piv = len(self.selection.pivot_ids)
+            self.inspector.setTitle(f"Bone · {bone.name}" + (f"  (+{extra} more)" if extra > 0 else "")
+                                    + (f"  + {n_piv} pivot{'s' if n_piv != 1 else ''}" if n_piv else ""))
         elif pivot:
             self.inspector.setTitle("Pivot")
         elif multi_pivots:
@@ -1521,8 +1748,8 @@ class EditorWindow(QMainWindow):
             self.scale_y_spin.setValue(image.scale_y)
             for w in (self.image_rot_spin, self.scale_x_spin, self.scale_y_spin):
                 w.blockSignals(False)
-            self._attach_preselect = list(image.pivot_ids) if image.pivot_ids else []
-            count = len(image.pivot_ids) if image.pivot_ids else 2
+            self._attach_preselect = list(image.pivot_ids) or self._suggest_attach_pivots(image)
+            count = max(2, len(self._attach_preselect))
             self.attach_count_combo.blockSignals(True)
             idx = self.attach_count_combo.findData(count)
             self.attach_count_combo.setCurrentIndex(idx if idx >= 0 else 0)
@@ -1725,6 +1952,8 @@ class EditorWindow(QMainWindow):
                 self.rig_list.setCurrentItem(item)
         self.rig_list.blockSignals(False)
         self.rig_delete_btn.setEnabled(self.mode.allows_structure_changes and len(self.project.rigs) > 1)
+        self.rig_add_btn.setEnabled(self.mode.allows_structure_changes)
+        self.rig_duplicate_btn.setEnabled(self.mode.allows_structure_changes)
         att = self.project.active_rig.attached_to
         target = self.project.rigs.get(att.target_rig_id) if att else None
         if att is None or target is None:
@@ -1840,29 +2069,59 @@ class EditorWindow(QMainWindow):
         self.statusBar().showMessage(f"Added '{rig.skeleton.name}' — draw its bones with the Bone tool")
 
     def import_rig_as_new_rig_dialog(self) -> None:
+        """Add every rig in a rig or project file to this project as new,
+        independent rigs — animation included. Each load gets fresh ids
+        (see serializer.load_rigs), so the same file can be added again and
+        again; a repeat copy is nudged aside so it doesn't hide the last one."""
         if not self.mode.allows_structure_changes:
             self.statusBar().showMessage("Rigs can only be added in Edit mode")
             return
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Import Rig as New Rig", "", "BoneRig Rig (*.json)", options=self._dlg_options
-        )
+        path = get_open_path(self, "Add Rig from File", "rig", RIG_OR_PROJECT_FILTERS, accept_label="Add",
+                             start_dir=self._project_dir(), project_dir=self._project_dir())
         if not path:
             return
-        pivots, bones, images = load_rig(Path(path))
-        if not bones:
-            self.statusBar().showMessage("That file has no bones to import")
+        try:
+            rigs = load_rigs(path)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Couldn't add rig", str(exc))
+            return
+        rigs = [r for r in rigs if r.skeleton.bones or r.skeleton.images]
+        if not rigs:
+            self.statusBar().showMessage("That file has no bones to add")
             return
         self.push_undo()
-        skeleton = Skeleton(name=Path(path).stem)
-        # Grafted (fresh ids), not loaded as-is: importing the same file
-        # twice, or a file cut from a rig already in this project, would
-        # otherwise put two rigs on the same pivot ids — and every
-        # rig_for_pivot-style lookup assumes ids are unique project-wide.
-        new_ids = skeleton.graft(pivots, bones, images, offset=(24.0, 24.0))
-        rig = self.project.add_rig(Rig(skeleton=skeleton))
+        for rig in rigs:
+            self._add_rig_copy(rig, rig.skeleton.name or path.stem)
+        self.set_active_rig(rigs[-1].id)
+        names = ", ".join(f"'{r.skeleton.name}'" for r in rigs)
+        self.statusBar().showMessage(f"Added {names} from {path.name}")
+
+    def duplicate_rig(self) -> None:
+        if not self.mode.allows_structure_changes:
+            self.statusBar().showMessage("Rigs can only be duplicated in Edit mode")
+            return
+        source = self.project.active_rig
+        self.push_undo()
+        rig = self._add_rig_copy(clone_rig(source), source.skeleton.name)
         self.set_active_rig(rig.id)
-        self.select_bones(new_ids, new_ids[-1])
-        self.statusBar().showMessage(f"Imported '{skeleton.name}' as a new rig")
+        self.statusBar().showMessage(f"Duplicated '{source.skeleton.name}' as '{rig.skeleton.name}'")
+
+    def _add_rig_copy(self, rig: Rig, base_name: str) -> Rig:
+        """Add `rig` under a unique name ("Arm", "Arm 2", …). Each earlier
+        copy of the same name shifts it a further step down-right, so
+        stacked copies stay individually visible and clickable."""
+        base = base_name.rstrip()
+        stem = base.rsplit(" ", 1)[0] if base.rsplit(" ", 1)[-1].isdigit() else base
+        names = {r.skeleton.name for r in self.project.rigs.values()}
+        copies = sum(1 for n in names if n == stem or (n.startswith(stem + " ") and n[len(stem) + 1:].isdigit()))
+        if copies:
+            rig.translate(40.0 * copies, 40.0 * copies)
+        name, n = stem, 1
+        while name in names:
+            n += 1
+            name = f"{stem} {n}"
+        rig.skeleton.name = name
+        return self.project.add_rig(rig)
 
     def can_fuse_with(self, pivot_id: str) -> bool:
         """True if Ctrl-clicking `pivot_id` should mark it as the Fuse
@@ -2002,11 +2261,12 @@ class EditorWindow(QMainWindow):
         self.timeline.set_state(
             anim.frame_count,
             self._anim_frame,
-            set(anim.set_frames()),
+            self.project.set_frames(),
             pending=pending,
             ease_markers=dict(self._active_easing_curve().markers),
             ease_mode=self._ease_mode,
             scoped_available=self._posing_locked,
+            fps=anim.fps,
         )
 
     def _on_timeline_frame(self, frame: int) -> None:
@@ -2046,25 +2306,33 @@ class EditorWindow(QMainWindow):
         """Called by the canvas after a drag settles — commit pose as Set on current frame."""
         if self.mode.name != "Animate" or self._posing_locked:
             return
-        self.project.animation.set_pose(self._anim_frame, capture_pose(self.project.skeleton))
+        self._set_all_rigs(self._anim_frame)
         self._refresh_timeline()
         self.statusBar().showMessage(f"Set frame {self._anim_frame}")
+
+    def _set_all_rigs(self, frame: int) -> None:
+        """Set `frame` on the one shared timeline: every visible rig's
+        on-screen arrangement is committed there, not just the rig being
+        posed — a Set frame is a keyframe for the whole scene."""
+        for rig in self.project.timeline_rigs():
+            rig.animation.set_pose(frame, capture_pose(rig.skeleton))
 
     def _mark_pose(self) -> None:
         if self.mode.name != "Animate" or self._posing_locked:
             return
         self.push_undo()
-        self.project.animation.set_pose(self._anim_frame, capture_pose(self.project.skeleton))
+        self._set_all_rigs(self._anim_frame)
         self._refresh_timeline()
         self.statusBar().showMessage(f"Set frame {self._anim_frame}")
 
     def _clear_pose(self) -> None:
         if self.mode.name != "Animate" or self._posing_locked:
             return
-        if self._anim_frame not in self.project.animation.poses:
+        if not self.project.is_set(self._anim_frame):
             return
         self.push_undo()
-        self.project.animation.clear_pose(self._anim_frame)
+        for rig in self.project.rigs.values():
+            rig.animation.clear_pose(self._anim_frame)
         self._apply_anim_frame(self._anim_frame)
         self._refresh_timeline()
         self.statusBar().showMessage(f"Cleared set on frame {self._anim_frame}")
@@ -2076,7 +2344,8 @@ class EditorWindow(QMainWindow):
         if self.mode.name != "Animate" or self._posing_locked:
             return
         self.push_undo()
-        self.project.animation.clear_range(lo, hi)
+        for rig in self.project.rigs.values():
+            rig.animation.clear_range(lo, hi)
         self._apply_anim_frame(self._anim_frame)
         self._refresh_timeline()
         self.timeline.clear_range_selection()
@@ -2086,7 +2355,8 @@ class EditorWindow(QMainWindow):
         if self.mode.name != "Animate" or self._posing_locked:
             return
         self.push_undo()
-        self.project.animation.remove_range(lo, hi)
+        for rig in self.project.rigs.values():
+            rig.animation.remove_range(lo, hi)
         n = hi - lo + 1
         if self._anim_frame > hi:
             self._anim_frame -= n
@@ -2098,10 +2368,63 @@ class EditorWindow(QMainWindow):
         self.timeline.clear_range_selection()
         self.statusBar().showMessage(f"Removed frames {lo}-{hi} and shifted the rest left")
 
+    def copy_frames(self) -> None:
+        """Copy the timeline's selected range (Shift-click a second frame to
+        make one), or just the current frame. Unset frames are copied as
+        gaps, so a paste reproduces the exact same spacing."""
+        if self.mode.name != "Animate":
+            self.statusBar().showMessage("Switch to Animate mode to copy frames")
+            return
+        lo, hi = self.timeline.bar.selected_range() or (self._anim_frame, self._anim_frame)
+        # Every visible rig's frames, keyed by rig id — one timeline, so a
+        # copy takes the whole scene over that range.
+        self._frame_clipboard = {
+            rig.id: [dict(rig.animation.poses[f]) if f in rig.animation.poses else None for f in range(lo, hi + 1)]
+            for rig in self.project.timeline_rigs()
+        }
+        self._frame_clipboard_len = hi - lo + 1
+        set_count = sum(1 for f in range(lo, hi + 1) if self.project.is_set(f))
+        what = f"frame {lo}" if lo == hi else f"frames {lo}–{hi}"
+        self.statusBar().showMessage(f"Copied {what} ({set_count} set) · Ctrl+V pastes at the playhead")
+
+    def paste_frames(self) -> None:
+        """Paste the copied frames starting at the playhead, overwriting
+        what's there and growing the timeline if they run past its end."""
+        if self.mode.name != "Animate" or self._posing_locked:
+            self.statusBar().showMessage("Switch to Animate mode to paste frames")
+            return
+        clip = getattr(self, "_frame_clipboard", None)
+        targets = [r for r in self.project.rigs.values() if clip and r.id in clip]
+        if not targets:
+            self.statusBar().showMessage("Nothing to paste — select frames on the timeline and press Ctrl+C")
+            return
+        length = self._frame_clipboard_len
+        start = self._anim_frame
+        self.push_undo()
+        if start + length > self.project.animation.frame_count:
+            self.project.set_frame_count(start + length)
+        for rig in targets:
+            pivots = rig.skeleton.pivots
+            for i, pose in enumerate(clip[rig.id]):
+                if pose is None:
+                    rig.animation.clear_pose(start + i)
+                else:
+                    rig.animation.set_pose(start + i, {pid: xy for pid, xy in pose.items() if pid in pivots})
+        self._apply_anim_frame(self._anim_frame)
+        self._refresh_timeline()
+        end = start + length - 1
+        self.statusBar().showMessage(f"Pasted {length} frame(s) at {start}" + (f"–{end}" if end > start else ""))
+
+    def _set_fps(self, fps: int) -> None:
+        self.project.set_fps(float(fps))
+        if self._play_timer is not None and self._play_timer.isActive():
+            self._play_timer.start(max(16, int(1000 / fps)))
+        self.statusBar().showMessage(f"Playback and export at {fps} fps")
+
     def _set_frame_count(self, count: int) -> None:
         anim = self.project.animation
         count = max(2, count)
-        losing = sorted(f for f in anim.poses if f >= count)
+        losing = sorted({f for r in self.project.rigs.values() for f in r.animation.poses if f >= count})
         if losing:
             reply = QMessageBox.question(
                 self,
@@ -2115,9 +2438,7 @@ class EditorWindow(QMainWindow):
                 # Revert the spinbox/bar display back to the unchanged state.
                 self._refresh_timeline()
                 return
-        anim.frame_count = count
-        for f in losing:
-            del anim.poses[f]
+        self.project.set_frame_count(count)
         if self._anim_frame >= anim.frame_count:
             self._anim_frame = anim.frame_count - 1
             self._apply_anim_frame(self._anim_frame)
@@ -2140,9 +2461,9 @@ class EditorWindow(QMainWindow):
         if self.mode.name != "Animate":
             return
         frame = self._anim_frame
-        anim = self.project.animation
+        is_set = self.project.is_set
         if self._solve_pending_start is None:
-            if anim.is_set(frame):
+            if is_set(frame):
                 self._mark_solve_start(frame)
             else:
                 self.statusBar().showMessage(f"Frame {frame} must be set before it can start a Solve.")
@@ -2151,7 +2472,7 @@ class EditorWindow(QMainWindow):
         if frame == start:
             self._cancel_posing()
             return
-        if anim.is_set(frame):
+        if is_set(frame):
             self._mark_solve_end(frame)
         else:
             self.statusBar().showMessage(f"Frame {frame} must be set before it can end a Solve.")
@@ -2159,10 +2480,10 @@ class EditorWindow(QMainWindow):
     def _on_timeline_right_click(self, frame: int, global_pos) -> None:
         if self.mode.name != "Animate":
             return
-        anim = self.project.animation
+        is_set = self.project.is_set
         menu = QMenu(self)
         if self._solve_pending_start is None:
-            if anim.is_set(frame):
+            if is_set(frame):
                 act = menu.addAction(f"Mark frame {frame} as Solve start (posed)")
                 act.triggered.connect(lambda: self._mark_solve_start(frame))
             else:
@@ -2173,7 +2494,7 @@ class EditorWindow(QMainWindow):
             if frame == start:
                 act = menu.addAction(f"Cancel Solve start (frame {start})")
                 act.triggered.connect(self._cancel_posing)
-            elif anim.is_set(frame):
+            elif is_set(frame):
                 act = menu.addAction(f"Solve to frame {frame} (end)")
                 act.triggered.connect(lambda: self._mark_solve_end(frame))
             else:
@@ -2205,10 +2526,9 @@ class EditorWindow(QMainWindow):
             return
         a, b = (start, frame) if start <= frame else (frame, start)
         anim = self.project.animation
-        pose_a, pose_b = anim.get_pose(a), anim.get_pose(b)
         self._solve_pending_start = None
         self._set_posing_locked(False)
-        if a == b or not pose_a or not pose_b:
+        if a == b or not self.project.is_set(a) or not self.project.is_set(b):
             self.statusBar().showMessage("Solve needs two distinct set frames.")
             return
         self.push_undo()
@@ -2225,9 +2545,16 @@ class EditorWindow(QMainWindow):
             easing = global_curve
         else:
             easing = None
-        filled = solve_segment(self.project.skeleton, pose_a, pose_b, a, b, easing=easing)
-        for f, pose in filled.items():
-            anim.set_pose(f, pose)
+        # Every visible rig is solved over the same span. A rig with no key
+        # exactly on an end uses what it shows there (its held pose).
+        for rig in self.project.timeline_rigs():
+            ra = rig.animation
+            pose_a, pose_b = ra.get_pose(a) or ra.pose_for_display(a), ra.get_pose(b) or ra.pose_for_display(b)
+            if not pose_a or not pose_b:
+                continue
+            filled = solve_segment(rig.skeleton, pose_a, pose_b, a, b, easing=easing)
+            for f, pose in filled.items():
+                ra.set_pose(f, pose)
         self._anim_frame = b
         self._apply_anim_frame(b)
         self._refresh_timeline()
@@ -2291,8 +2618,10 @@ class EditorWindow(QMainWindow):
             self.timeline.play_btn.blockSignals(False)
 
     def export_webp_dialog(self) -> None:
-        selected, _ = QFileDialog.getSaveFileName(
-            self, "Transparent Export (WebP)", "animation.webp", "WebP (*.webp)", options=self._dlg_options
+        selected = get_save_path(
+            self, "Transparent Export (WebP)", "export", WEBP_FILTERS,
+            self._default_filename(self.project.name, "animation", ".webp"),
+            accept_label="Export", start_dir=self._project_dir(), project_dir=self._project_dir(),
         )
         if not selected:
             return
@@ -2314,8 +2643,10 @@ class EditorWindow(QMainWindow):
             QMessageBox.warning(self, "Export failed", str(exc))
 
     def export_mp4_dialog(self) -> None:
-        selected, _ = QFileDialog.getSaveFileName(
-            self, "Video Export (MP4)", "animation.mp4", "MP4 (*.mp4)", options=self._dlg_options
+        selected = get_save_path(
+            self, "Video Export (MP4)", "export", MP4_FILTERS,
+            self._default_filename(self.project.name, "animation", ".mp4"),
+            accept_label="Export", start_dir=self._project_dir(), project_dir=self._project_dir(),
         )
         if not selected:
             return

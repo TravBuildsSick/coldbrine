@@ -25,9 +25,10 @@ class Selection:
         self.bone_ids = set(ids)
         self.bone_id = primary if primary in self.bone_ids else (ids[-1] if ids else None)
 
+    # Toggling (Shift/Ctrl-click) keeps the other kind selected, so bones
+    # and pivots can be picked up together; only images stay exclusive.
     def toggle_bone(self, bone_id: str) -> None:
-        self.pivot_id = self.image_id = None
-        self.pivot_ids = set()
+        self.image_id = None
         if bone_id in self.bone_ids:
             self.bone_ids.discard(bone_id)
             self.bone_id = next(iter(self.bone_ids), None)
@@ -41,8 +42,7 @@ class Selection:
         self.pivot_ids = {pivot_id}
 
     def toggle_pivot(self, pivot_id: str) -> None:
-        self.bone_id = self.image_id = None
-        self.bone_ids = set()
+        self.image_id = None
         if pivot_id in self.pivot_ids:
             self.pivot_ids.discard(pivot_id)
             self.pivot_id = next(iter(self.pivot_ids), None)

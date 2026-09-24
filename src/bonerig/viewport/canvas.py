@@ -1,15 +1,17 @@
 from __future__ import annotations
 from math import hypot
-from PySide6.QtCore import QPoint, QPointF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QPainter, QPen, QTransform
-from PySide6.QtWidgets import QGraphicsColorizeEffect, QGraphicsRectItem, QGraphicsScene, QGraphicsView
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QGuiApplication, QPainter, QPen, QSurfaceFormat, QTransform
+from PySide6.QtOpenGLWidgets import QOpenGLWidget
+from PySide6.QtWidgets import (QGraphicsColorizeEffect, QGraphicsEllipseItem, QGraphicsItem, QGraphicsLineItem,
+    QGraphicsRectItem, QGraphicsSimpleTextItem, QGraphicsScene, QGraphicsView, QRubberBand, QWidget)
 from .renderer import BoneItem, ImageLayerItem, LengthHandleItem, PivotItem, TendonItem
 from ..editor.tools import Tool
 from ..editor.edit_mode import EditMode
 from ..model import apply_attachments, apply_pose, capture_pose, resolve_frame
-from ..project.settings import get_zoom_to_focus
+from ..project.settings import get_gpu_canvas, get_zoom_to_focus
 from .. import theme as theme_mod
-from ..theme import ANCHOR, BONE, CANVAS, ION, ONION_AFTER, ONION_BEFORE, PLASMA, TEXT_MUTED
+from ..theme import ANCHOR, BONE, CANVAS, ION, ONION_AFTER, ONION_BEFORE, PLASMA, TEXT, TEXT_MUTED
 
 # Onion ghost opacity for the nearest frame; each frame further away fades by
 # ONION_FALLOFF on top of that (so range=3 gives a visibly receding trail
@@ -28,6 +30,9 @@ class RigCanvas(QGraphicsView):
 
     def __init__(self, editor) -> None:
         super().__init__()
+        # Must happen before anything else grabs self.viewport() (the rubber
+        # band below is parented to it), since setViewport deletes the old one.
+        self.set_gpu_rendering(get_gpu_canvas())
         self.setMouseTracking(True)
         self.editor = editor
         self.scene = QGraphicsScene(self)
@@ -46,6 +51,7 @@ class RigCanvas(QGraphicsView):
             lambda _id: self.setBackgroundBrush(QBrush(CANVAS))
         )
         self.setDragMode(QGraphicsView.NoDrag)
+        self.setFocusPolicy(Qt.StrongFocus)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         # NOT AnchorUnderMouse: selecting an item toggles inspector rows,
         # which resizes the splitter pane holding this view. AnchorUnderMouse
@@ -67,13 +73,26 @@ class RigCanvas(QGraphicsView):
         # rigidly (and snapped/attached on release — see EditorWindow.
         # finish_rigid_drag).
         self.rigid_pivot_id = None
+        self._rigid_press = None
         self.drag_bone_id = None
         self.drag_length_id = None
         self.drag_image_id = None
         self._last_scene = None
         self._drag_pushed = False
         self._dragging = False
-        self.draw_start = None
+        # Bone tool: click to set where a bone starts, click again to place
+        # its end. bone_origin is that start — an existing pivot id, or a
+        # bare scene point before the first bone of a new chain exists —
+        # and each placed bone moves it to the new end pivot, so the ghost
+        # keeps stretching from the chain tip. None = nothing started.
+        self.bone_origin: str | QPointF | None = None
+        self._ghost_pos: QPointF | None = None
+        self._ghost_items: list[QGraphicsItem] = []
+        # Box select: drag origin in viewport coords, and whether it adds to
+        # the existing selection (Shift/Ctrl held at press).
+        self.marquee_origin = None
+        self._marquee_additive = False
+        self._rubber_band = QRubberBand(QRubberBand.Rectangle, self.viewport())
         self.pin_source = None
         self.pan_start = None
         # While True (a Solve start/end pair is pending), only pan (middle-drag)
@@ -86,6 +105,32 @@ class RigCanvas(QGraphicsView):
         # Frame border guide (Project.frame). The editor owns this flag and
         # the persisted preference behind it; see set_frame_border_visible.
         self.show_frame_border = True
+
+    def set_gpu_rendering(self, enabled: bool) -> None:
+        """Draw the canvas with OpenGL instead of Qt's software rasterizer.
+
+        On some X11 setups (seen on NVIDIA + KWin) pushing a software-painted
+        frame to the screen costs ~100 ms for a canvas-sized area no matter
+        what's in it, which made every drag crawl at a few frames a second.
+        The GPU path sidesteps that. Headless platforms have no GL, so they
+        keep the software path."""
+        gpu = enabled and QGuiApplication.platformName() not in ("offscreen", "minimal")
+        if gpu == isinstance(self.viewport(), QOpenGLWidget):
+            return
+        if gpu:
+            fmt = QSurfaceFormat()
+            fmt.setSamples(4)  # the GL paint engine only antialiases via multisampling
+            viewport = QOpenGLWidget()
+            viewport.setFormat(fmt)
+            self.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
+        else:
+            viewport = QWidget()
+            self.setViewportUpdateMode(QGraphicsView.MinimalViewportUpdate)
+        band = getattr(self, "_rubber_band", None)
+        self.setViewport(viewport)
+        if band is not None:
+            self._rubber_band = QRubberBand(QRubberBand.Rectangle, self.viewport())
+        self.viewport().setMouseTracking(True)
 
     def set_skeleton(self, skeleton) -> None:
         self.skeleton = skeleton
@@ -102,7 +147,10 @@ class RigCanvas(QGraphicsView):
         self.rigid_pivot_id = None
         self._last_scene = None
         self._dragging = False
-        self.draw_start = None
+        self.bone_origin = None
+        self._draw_bone_ghost()
+        self.marquee_origin = None
+        self._rubber_band.hide()
         self.pin_source = None
 
     # -- rendering --------------------------------------------------------
@@ -126,6 +174,7 @@ class RigCanvas(QGraphicsView):
         return [r.skeleton for r in self._rigs()] or [self.skeleton]
 
     def rebuild(self) -> None:
+        self._ghost_items = []  # scene.clear() deletes them
         self.scene.clear()
         self.items.clear()
         self._owner.clear()
@@ -147,6 +196,7 @@ class RigCanvas(QGraphicsView):
             self._build_skeleton(skeleton, active=skeleton is self.skeleton)
         self._build_frame_border()
         self._style_selection()
+        self._draw_bone_ghost()
 
     def _build_frame_border(self) -> None:
         """Dashed guide for the project's frame border — the region export
@@ -326,6 +376,9 @@ class RigCanvas(QGraphicsView):
         if event.button() == Qt.MiddleButton:
             self.pan_start = event.position().toPoint(); self.setCursor(Qt.ClosedHandCursor); return
         if event.button() == Qt.RightButton:
+            if self.tool is Tool.BONE and self.bone_origin is not None:
+                self._cancel_bone_draw()
+                return
             if self.mode.name == "Edit" and not self.posing_locked:
                 pivot_id = self._pivot_at(scene_pos)
                 if pivot_id:
@@ -340,12 +393,19 @@ class RigCanvas(QGraphicsView):
 
         animating = self.mode.name == "Animate"
         # Structure tools are Edit-only.
-        if animating and self.tool is not Tool.SELECT:
+        if not self.mode.can_use(self.tool):
+            return
+
+        if self.tool is Tool.MARQUEE:
+            self.marquee_origin = event.position().toPoint()
+            self._marquee_additive = bool(event.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier))
+            self._rubber_band.setGeometry(QRect(self.marquee_origin, QSize()))
+            self._rubber_band.show()
             return
 
         pivot_id = self._pivot_at(scene_pos)
         bone_id = self._bone_at(scene_pos)
-        additive = bool(event.modifiers() & Qt.ControlModifier)
+        additive = bool(event.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier))
 
         if self.tool is Tool.SELECT and not pivot_id and not bone_id:
             # Nothing on the active rig here — maybe another rig. Ctrl-click
@@ -367,17 +427,18 @@ class RigCanvas(QGraphicsView):
             # Shift-drag: move this whole rig rigidly by the grabbed pivot,
             # to snap/attach it onto another rig's pivot on release. A
             # modifier on purpose — plain drags are posing, and proximity
-            # alone must never attach anything.
-            self.editor.select_pivot(pivot_id)
+            # alone must never attach anything. A Shift-click that never
+            # moves is a multi-select toggle instead (see mouseReleaseEvent),
+            # so the move only starts once the pointer actually travels.
             self._drag_pushed = False
             self.rigid_pivot_id = pivot_id
+            self._rigid_press = scene_pos
             self._last_scene = scene_pos
             self._dragging = True
             return
 
         if self.tool is Tool.BONE:
-            if not pivot_id and not bone_id:
-                self.draw_start = scene_pos
+            self._bone_click(scene_pos, pivot_id)
             return
 
         if self.tool is Tool.PIN:
@@ -459,7 +520,7 @@ class RigCanvas(QGraphicsView):
 
     def _update_hover(self, event) -> None:
         dragging = any((self.drag_pivot_id, self.drag_bone_id, self.drag_length_id, self.drag_image_id,
-                         self.rigid_pivot_id, self.pan_start is not None, self.draw_start is not None))
+                         self.rigid_pivot_id, self.pan_start is not None))
         if dragging or not self.skeleton:
             self.hovered_changed.emit(None)
             return
@@ -488,7 +549,12 @@ class RigCanvas(QGraphicsView):
             self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
             self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
             return
-        if self.draw_start is not None:
+        if self.marquee_origin is not None:
+            self._rubber_band.setGeometry(QRect(self.marquee_origin, event.position().toPoint()).normalized())
+            return
+        if self.tool is Tool.BONE:
+            self._ghost_pos = self.mapToScene(event.position().toPoint())
+            self._draw_bone_ghost()
             return
         # Posing (pivot/bone drag) is allowed when allows_pose_changes even if
         # structure changes are locked. Length/image structure drags still require Edit.
@@ -503,6 +569,11 @@ class RigCanvas(QGraphicsView):
             dx, dy = pos.x() - self._last_scene.x(), pos.y() - self._last_scene.y()
             if not dx and not dy:
                 return
+            if not self._drag_pushed:
+                press = self._rigid_press
+                if hypot(pos.x() - press.x(), pos.y() - press.y()) < self._threshold(4):
+                    return
+                self.editor.select_pivot(self.rigid_pivot_id)
             self._begin_drag_undo()
             # Pivots only: in Animate a rigid move is a pose change, and free
             # images are structure (they aren't part of any pose).
@@ -557,15 +628,19 @@ class RigCanvas(QGraphicsView):
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.MiddleButton:
             self.pan_start = None; self.setCursor(Qt.ArrowCursor); return
-        if self.draw_start is not None and event.button() == Qt.LeftButton:
-            end = self.mapToScene(event.position().toPoint())
-            if hypot(end.x() - self.draw_start.x(), end.y() - self.draw_start.y()) >= 5:
-                self.editor.push_undo()
-                bone = self.skeleton.create_bone((self.draw_start.x(), self.draw_start.y()), (end.x(), end.y()))
-                self.rebuild(); self.editor._refresh_tree(); self.editor.select_bone(bone.id)
-            self.draw_start = None
+        if self.marquee_origin is not None and event.button() == Qt.LeftButton:
+            self._finish_marquee(event.position().toPoint())
+            self.marquee_origin = None
+            self._rubber_band.hide()
+            return
         rigid = self.rigid_pivot_id if self._drag_pushed else None
+        clicked = self.rigid_pivot_id if not self._drag_pushed else None
         self.rigid_pivot_id = None
+        if clicked is not None:
+            self._last_scene = None
+            self._dragging = False
+            self.editor.toggle_pivot(clicked)
+            return
         if rigid is not None:
             self._last_scene = None
             self._dragging = False
@@ -582,8 +657,138 @@ class RigCanvas(QGraphicsView):
             if hasattr(self.editor, "on_pose_edited"):
                 self.editor.on_pose_edited()
 
+    def _bone_origin_point(self) -> QPointF | None:
+        origin = self.bone_origin
+        if isinstance(origin, str):
+            pivot = self.skeleton.pivots.get(origin) if self.skeleton else None
+            if pivot is None:  # undone, deleted, or the active rig changed
+                self.bone_origin = None
+                return None
+            return QPointF(pivot.x, pivot.y)
+        return origin
+
+    def _bone_click(self, pos: QPointF, pivot_id: str | None) -> None:
+        """First click sets the start (snapping to a pivot under the cursor);
+        each click after that places a bone's end and carries on from it."""
+        start = self._bone_origin_point()
+        if start is None:
+            self.bone_origin = pivot_id or QPointF(pos)
+            if pivot_id:
+                self.editor.select_pivot(pivot_id)
+            self.editor.statusBar().showMessage("Bone tool: click to place the end · right-click or Esc to stop")
+            self._draw_bone_ghost()
+            return
+        if hypot(pos.x() - start.x(), pos.y() - start.y()) < self._threshold(5):
+            return
+        end_xy = (pos.x(), pos.y())
+        self.editor.push_undo()
+        if isinstance(self.bone_origin, str):
+            bone = self.skeleton.spawn_child_bone(self.bone_origin, end_xy=end_xy)
+        else:
+            bone = self.skeleton.create_bone((start.x(), start.y()), end_xy)
+        if bone is None:
+            self.editor._undo_stack.pop()
+            self.editor._update_undo_action()
+            return
+        self.bone_origin = bone.end_pivot_id
+        self.rebuild(); self.editor._refresh_tree(); self.editor.select_bone(bone.id)
+        self.editor.statusBar().showMessage("Bone placed · click to add the next one · right-click or Esc to stop")
+
+    def _cancel_bone_draw(self) -> None:
+        self.bone_origin = None
+        self._draw_bone_ghost()
+        self.editor.statusBar().showMessage("Bone chain ended · click to start a new one")
+
+    def _draw_bone_ghost(self) -> None:
+        """Translucent preview of what the next Bone-tool click will make:
+        just a start marker before anything is placed (ringed when it would
+        snap onto an existing pivot), then a bone stretching from the chain
+        tip to the cursor. Takes no mouse input, so hit tests ignore it."""
+        for item in self._ghost_items:
+            if item.scene() is self.scene:
+                self.scene.removeItem(item)
+        self._ghost_items = []
+        if (self.tool is not Tool.BONE or self._ghost_pos is None or not self.skeleton
+                or not self.mode.can_use(Tool.BONE) or self.posing_locked):
+            return
+        cursor = self._ghost_pos
+        start = self._bone_origin_point()
+        if start is None:
+            hover = self._pivot_at(cursor)
+            pivot = self.skeleton.pivots[hover] if hover else None
+            self._add_ghost_pivot(QPointF(pivot.x, pivot.y) if pivot else cursor, snapped=pivot is not None)
+            return
+        line = QGraphicsLineItem(start.x(), start.y(), cursor.x(), cursor.y())
+        pen = QPen(BONE, 4)
+        pen.setStyle(Qt.DashLine)
+        line.setPen(pen)
+        self._add_ghost(line, opacity=0.6)
+        if not isinstance(self.bone_origin, str):
+            self._add_ghost_pivot(start)
+        self._add_ghost_pivot(cursor)
+        label = QGraphicsSimpleTextItem(f"{hypot(cursor.x() - start.x(), cursor.y() - start.y()):.0f}")
+        label.setBrush(QBrush(TEXT))
+        label.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+        label.setPos(cursor.x(), cursor.y())
+        # Offset in screen pixels, not scene units, so it clears the cursor at any zoom.
+        label.setTransform(QTransform.fromTranslate(12, 8))
+        self._add_ghost(label, opacity=0.8)
+
+    def _add_ghost_pivot(self, at: QPointF, snapped: bool = False) -> None:
+        radius = 10.0 if snapped else 7.0
+        dot = QGraphicsEllipseItem(-radius, -radius, radius * 2, radius * 2)
+        dot.setPos(at)
+        dot.setBrush(Qt.NoBrush if snapped else QBrush(ION))
+        dot.setPen(QPen(PLASMA if snapped else TEXT, 2))
+        self._add_ghost(dot, opacity=0.9 if snapped else 0.55)
+
+    def _add_ghost(self, item: QGraphicsItem, opacity: float) -> None:
+        item.setOpacity(opacity)
+        item.setZValue(100)
+        item.setAcceptedMouseButtons(Qt.NoButton)
+        self.scene.addItem(item)
+        self._ghost_items.append(item)
+
+    def _finish_marquee(self, end: QPoint) -> None:
+        sel = self.editor.selection
+        drag = end - self.marquee_origin
+        if abs(drag.x()) < 3 and abs(drag.y()) < 3:
+            if not self._marquee_additive:
+                self.editor.select_none()
+            return
+        rect = QRectF(self.mapToScene(self.marquee_origin), self.mapToScene(end)).normalized()
+        sk = self.skeleton
+        inside = lambda x, y: rect.contains(QPointF(x, y))
+        bone_ids = []
+        for bone in sk.bones.values():
+            ax, ay, bx, by = sk.bone_segment(bone)
+            if inside(ax, ay) and inside(bx, by):
+                bone_ids.append(bone.id)
+        # The selection holds bones or pivots, not both — bones win.
+        if bone_ids:
+            if self._marquee_additive:
+                bone_ids = list(sel.bone_ids) + [b for b in bone_ids if b not in sel.bone_ids]
+            self.editor.select_bones(bone_ids)
+            return
+        pivot_ids = [p.id for p in sk.pivots.values() if p.on_bone not in sk.bones and inside(p.x, p.y)]
+        if pivot_ids:
+            if self._marquee_additive:
+                pivot_ids = list(sel.pivot_ids) + [p for p in pivot_ids if p not in sel.pivot_ids]
+            self.editor.select_pivots(pivot_ids)
+        elif not self._marquee_additive:
+            self.editor.select_none()
+
+    def keyPressEvent(self, event) -> None:
+        if (event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Escape) and self.tool is Tool.BONE
+                and self.bone_origin is not None):
+            self._cancel_bone_draw()
+            return
+        super().keyPressEvent(event)
+
     def leaveEvent(self, event) -> None:
         self.hovered_changed.emit(None)
+        self._ghost_pos = None
+        self._draw_bone_ghost()
         super().leaveEvent(event)
 
     def wheelEvent(self, event) -> None:

@@ -61,10 +61,27 @@ def test_v4_roundtrip_keeps_every_rig_active_id_and_attachment(tmp_path: Path):
     assert loaded.active_rig_id == rig_b.id
     assert loaded.skeleton.name == "B"
     assert loaded.animation.fps == 24.0
-    assert loaded.rigs[rig_a.id].animation.frame_count == 12
+    # One shared timeline: the longest rig's length wins, for every rig.
+    assert [r.animation.frame_count for r in loaded.rigs.values()] == [30, 30]
     att = loaded.rigs[rig_b.id].attached_to
     assert att == Attachment(rig_a.id, a_upper.end_pivot_id, b_upper.start_pivot_id, 4, 9)
     assert loaded.rigs[rig_a.id].attached_to is None
+
+
+def test_project_keeps_one_timeline_across_rigs():
+    a, _, _ = _arm(name="A")
+    b, _, _ = _arm((500, 0), name="B")
+    project = Project(rigs=[Rig(skeleton=a, animation=Animation(frame_count=12, fps=8.0))])
+    added = project.add_rig(Rig(skeleton=b, animation=Animation(frame_count=40, fps=30.0)))
+    anims = [r.animation for r in project.rigs.values()]
+    assert [x.frame_count for x in anims] == [40, 40]
+    assert [x.fps for x in anims] == [8.0, 8.0]  # the active rig's fps is the project's
+    assert anims[0].easing is anims[1].easing
+
+    added.animation.poses[35] = {}
+    project.set_frame_count(20)
+    assert [x.frame_count for x in anims] == [20, 20]
+    assert 35 not in added.animation.poses
 
 
 def test_single_rig_constructor_still_works():

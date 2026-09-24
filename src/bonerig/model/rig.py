@@ -57,6 +57,19 @@ class Rig:
     id: str = field(default_factory=new_id)
     active: bool = True
 
+    def translate(self, dx: float, dy: float) -> None:
+        """Move the whole rig — pivots, free images, and every stored pose —
+        so it looks the same, just somewhere else."""
+        for pivot in self.skeleton.pivots.values():
+            pivot.set_position(pivot.x + dx, pivot.y + dy)
+        for image in self.skeleton.images.values():
+            if not image.pivot_ids:
+                image.x += dx
+                image.y += dy
+        anim = self.animation
+        anim.rest_pose = {pid: (x + dx, y + dy) for pid, (x, y) in anim.rest_pose.items()}
+        anim.poses = {f: {pid: (x + dx, y + dy) for pid, (x, y) in pose.items()} for f, pose in anim.poses.items()}
+
     def release(self, frame: int) -> None:
         """Stop following the target from `frame` onward. Releasing at or
         before the span's start leaves nothing of it, so the record goes."""
