@@ -6,11 +6,12 @@ class Selection:
     bone_id: str | None = None
     pivot_id: str | None = None
     image_id: str | None = None
+    collider_id: str | None = None  # a floor/wall — exclusive, like images
     bone_ids: set[str] = field(default_factory=set)
     pivot_ids: set[str] = field(default_factory=set)
 
     def clear(self) -> None:
-        self.bone_id = self.pivot_id = self.image_id = None
+        self.bone_id = self.pivot_id = self.image_id = self.collider_id = None
         self.bone_ids = set()
         self.pivot_ids = set()
 
@@ -28,7 +29,7 @@ class Selection:
     # Toggling (Shift/Ctrl-click) keeps the other kind selected, so bones
     # and pivots can be picked up together; only images stay exclusive.
     def toggle_bone(self, bone_id: str) -> None:
-        self.image_id = None
+        self.image_id = self.collider_id = None
         if bone_id in self.bone_ids:
             self.bone_ids.discard(bone_id)
             self.bone_id = next(iter(self.bone_ids), None)
@@ -42,7 +43,7 @@ class Selection:
         self.pivot_ids = {pivot_id}
 
     def toggle_pivot(self, pivot_id: str) -> None:
-        self.image_id = None
+        self.image_id = self.collider_id = None
         if pivot_id in self.pivot_ids:
             self.pivot_ids.discard(pivot_id)
             self.pivot_id = next(iter(self.pivot_ids), None)

@@ -148,7 +148,7 @@ def resolve_frame(rigs: Iterable[Rig], frame: int) -> None:
     """
     rigs = [r for r in rigs if r.active]
     for rig in rigs:
-        pose = rig.animation.pose_for_display(frame)
+        pose = rig.animation.display_pose(frame, rig.skeleton)
         if pose:
             apply_pose(rig.skeleton, pose)
     apply_attachments(rigs, frame)

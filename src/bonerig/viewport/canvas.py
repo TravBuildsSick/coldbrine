@@ -1,11 +1,11 @@
 from __future__ import annotations
 from math import hypot
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QGuiApplication, QPainter, QPen, QSurfaceFormat, QTransform
+from PySide6.QtGui import QBrush, QColor, QGuiApplication, QPainter, QPen, QPixmap, QSurfaceFormat, QTransform
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
-from PySide6.QtWidgets import (QGraphicsColorizeEffect, QGraphicsEllipseItem, QGraphicsItem, QGraphicsLineItem,
-    QGraphicsRectItem, QGraphicsSimpleTextItem, QGraphicsScene, QGraphicsView, QRubberBand, QWidget)
-from .renderer import BoneItem, ImageLayerItem, LengthHandleItem, PivotItem, TendonItem
+from PySide6.QtWidgets import (QGraphicsEllipseItem, QGraphicsItem, QGraphicsLineItem,
+    QGraphicsPixmapItem, QGraphicsRectItem, QGraphicsSimpleTextItem, QGraphicsScene, QGraphicsView, QRubberBand, QWidget)
+from .renderer import BoneItem, ImageLayerItem, LengthHandleItem, PivotItem, TendonItem, tinted_pixmap
 from ..editor.tools import Tool
 from ..editor.edit_mode import EditMode
 from ..model import apply_attachments, apply_pose, capture_pose, resolve_frame
@@ -88,6 +88,18 @@ class RigCanvas(QGraphicsView):
         self.bone_origin: str | QPointF | None = None
         self._ghost_pos: QPointF | None = None
         self._ghost_items: list[QGraphicsItem] = []
+        # Floor/Wall tool: drag origin of the box being drawn, and its preview.
+        self.wall_origin: QPointF | None = None
+        self._wall_end: QPointF | None = None
+        self._wall_items: list[QGraphicsItem] = []
+        self.drag_collider_id: str | None = None
+        # Measure tool: the two ends, and whether the second is still
+        # following the mouse (mid-drag, or waiting for a second click).
+        self.measure_a: QPointF | None = None
+        self.measure_b: QPointF | None = None
+        self._measure_dragging = False
+        self._measure_waiting = False
+        self._measure_items: list[QGraphicsItem] = []
         # Box select: drag origin in viewport coords, and whether it adds to
         # the existing selection (Shift/Ctrl held at press).
         self.marquee_origin = None
@@ -149,6 +161,11 @@ class RigCanvas(QGraphicsView):
         self._dragging = False
         self.bone_origin = None
         self._draw_bone_ghost()
+        self.wall_origin = self._wall_end = None
+        self.drag_collider_id = None
+        self.measure_a = self.measure_b = None
+        self._measure_dragging = self._measure_waiting = False
+        self._draw_overlays()
         self.marquee_origin = None
         self._rubber_band.hide()
         self.pin_source = None
@@ -175,6 +192,8 @@ class RigCanvas(QGraphicsView):
 
     def rebuild(self) -> None:
         self._ghost_items = []  # scene.clear() deletes them
+        self._wall_items = []
+        self._measure_items = []
         self.scene.clear()
         self.items.clear()
         self._owner.clear()
@@ -194,9 +213,45 @@ class RigCanvas(QGraphicsView):
 
         for skeleton in skeletons:
             self._build_skeleton(skeleton, active=skeleton is self.skeleton)
+        self._build_backdrop()
+        self._build_colliders()
         self._build_frame_border()
         self._style_selection()
         self._draw_bone_ghost()
+        self._draw_overlays()
+
+    def _build_backdrop(self) -> None:
+        """The project's backdrop PNG, behind everything; never hit-testable."""
+        backdrop = getattr(getattr(self.editor, "project", None), "backdrop", None)
+        if backdrop is None:
+            return
+        item = QGraphicsPixmapItem(QPixmap(backdrop.path))
+        item.setTransformationMode(Qt.SmoothTransformation)
+        item.setPos(backdrop.x, backdrop.y)
+        item.setScale(backdrop.scale)
+        item.setZValue(-20000)
+        item.setAcceptedMouseButtons(Qt.NoButton)
+        self.scene.addItem(item)
+
+    def _build_colliders(self) -> None:
+        """Floors/walls: hatched boxes over the artwork but under bones.
+        Editor-only — export never draws them."""
+        for collider in getattr(getattr(self.editor, "project", None), "colliders", ()):
+            item = QGraphicsRectItem(collider.x, collider.y, collider.width, collider.height)
+            fill = QColor(TEXT_MUTED)
+            fill.setAlpha(110)
+            item.setBrush(QBrush(fill, Qt.BDiagPattern))
+            item.setZValue(-100)
+            self.scene.addItem(item)
+            self.items[("collider", collider.id)] = item
+            self._owner[("collider", collider.id)] = None
+
+    def _collider_at(self, pos: QPointF) -> str | None:
+        for collider in reversed(getattr(self.editor.project, "colliders", [])):
+            if (collider.x <= pos.x() <= collider.x + collider.width
+                    and collider.y <= pos.y() <= collider.y + collider.height):
+                return collider.id
+        return None
 
     def _build_frame_border(self) -> None:
         """Dashed guide for the project's frame border — the region export
@@ -313,11 +368,24 @@ class RigCanvas(QGraphicsView):
         opacity = ONION_MAX_OPACITY * (ONION_FALLOFF ** (distance - 1))
         for rig in rigs:
             skeleton = rig.skeleton
+            # Ghost bones too, so every part of the rig ghosts the same way
+            # whether or not it has artwork bound to it.
+            bone_pen = QPen(tint, 2)
+            bone_pen.setCosmetic(True)
+            for bone in skeleton.bones.values():
+                ax, ay, bx, by = skeleton.bone_segment(bone)
+                line = QGraphicsLineItem(ax, ay, bx, by)
+                line.setPen(bone_pen)
+                line.setZValue(-4000 - distance)
+                line.setOpacity(min(1.0, opacity * 1.6))
+                line.setAcceptedMouseButtons(Qt.NoButton)
+                self.scene.addItem(line)
             for image in sorted(skeleton.images.values(), key=lambda i: i.z_index):
                 if not image.bound:
                     continue
                 t = skeleton.image_transform(image)
-                item = ImageLayerItem(f"onion-{frame}-{image.id}", image.path)
+                item = ImageLayerItem(f"onion-{frame}-{image.id}", image.path,
+                                      pixmap=tinted_pixmap(image.path, tint))
                 item.setPos(t.tx, t.ty)
                 content = QTransform()
                 content.rotate(t.rotation)
@@ -327,10 +395,6 @@ class RigCanvas(QGraphicsView):
                 # z_index, and ordered among themselves by recency.
                 item.setZValue(-5000 - distance)
                 item.setOpacity(opacity)
-                effect = QGraphicsColorizeEffect()
-                effect.setColor(tint)
-                effect.setStrength(0.85)
-                item.setGraphicsEffect(effect)
                 # Deliberately not added to self.items — ghosts aren't
                 # selectable/hit-testable (_image_at etc. only look at
                 # self.items), and scene.clear() at the top of rebuild()
@@ -368,6 +432,15 @@ class RigCanvas(QGraphicsView):
                 img = owner.images.get(object_id)
                 bound = img.bound if img else False
                 item.setOpacity(1.0 if (object_id == sel.image_id or bound) else 0.6)
+            elif kind == "collider":
+                collider = next((c for c in self.editor.project.colliders if c.id == object_id), None)
+                chosen = object_id == getattr(sel, "collider_id", None)
+                magnetic = collider is not None and collider.magnet > 0
+                pen = QPen(PLASMA if chosen else (ION if magnetic else TEXT_MUTED), 2.5 if chosen else 1.5)
+                if magnetic and not chosen:
+                    pen.setStyle(Qt.DashLine)  # dashed outline = magnetic surface
+                pen.setCosmetic(True)
+                item.setPen(pen)
 
     # -- interaction -----------------------------------------------------
 
@@ -445,6 +518,14 @@ class RigCanvas(QGraphicsView):
             self._pin_press(scene_pos, pivot_id, bone_id)
             return
 
+        if self.tool is Tool.WALL:
+            self.wall_origin = self._wall_end = QPointF(scene_pos)
+            return
+
+        if self.tool is Tool.MEASURE:
+            self._measure_press(scene_pos)
+            return
+
         # SELECT — available in both Edit and Animate (posing).
         self._drag_pushed = False
         # Length handles are structure edits — Edit mode only.
@@ -477,8 +558,15 @@ class RigCanvas(QGraphicsView):
                 self._last_scene = scene_pos
                 self._dragging = True
             return
-        # Free image drag is a structure/placement edit — Edit only.
+        # Floors/walls and free images are scene setup — Edit only.
         if not animating:
+            collider_id = self._collider_at(scene_pos)
+            if collider_id:
+                self.editor.select_collider(collider_id)
+                self.drag_collider_id = collider_id
+                self._last_scene = scene_pos
+                self._dragging = True
+                return
             image_id = self._image_at(scene_pos)
             if image_id:
                 self.editor.select_image(image_id)
@@ -556,6 +644,17 @@ class RigCanvas(QGraphicsView):
             self._ghost_pos = self.mapToScene(event.position().toPoint())
             self._draw_bone_ghost()
             return
+        if self.tool is Tool.WALL:
+            if self.wall_origin is not None:
+                self._wall_end = self.mapToScene(event.position().toPoint())
+                self._draw_overlays()
+            return
+        if self.tool is Tool.MEASURE:
+            if self._measure_dragging or self._measure_waiting:
+                self.measure_b = self._measure_point(self.mapToScene(event.position().toPoint()))
+                self._draw_overlays()
+                self._report_measure()
+            return
         # Posing (pivot/bone drag) is allowed when allows_pose_changes even if
         # structure changes are locked. Length/image structure drags still require Edit.
         pos = self.mapToScene(event.position().toPoint())
@@ -587,6 +686,16 @@ class RigCanvas(QGraphicsView):
             self.skeleton.resize_bone(self.drag_length_id, pos.x(), pos.y(), gap=self._handle_gap(self.drag_length_id))
             self.rebuild()
             return
+        if self.drag_collider_id:
+            collider = next((c for c in self.editor.project.colliders if c.id == self.drag_collider_id), None)
+            if collider is not None:
+                self._begin_drag_undo()
+                collider.x += pos.x() - self._last_scene.x()
+                collider.y += pos.y() - self._last_scene.y()
+                self._last_scene = pos
+                self.editor.push_rigs_out_of_colliders()
+                self.rebuild()
+            return
         if self.drag_image_id:
             self._begin_drag_undo()
             img = self.skeleton.images[self.drag_image_id]
@@ -607,7 +716,8 @@ class RigCanvas(QGraphicsView):
             elif bone and self.skeleton.is_effectively_locked(bone.id):
                 self.skeleton.move_bone_rigid(self.drag_bone_id, dx, dy)
             else:
-                self.skeleton.translate_bone(self.drag_bone_id, dx, dy)
+                self.skeleton.swing_bone(self.drag_bone_id, (self._last_scene.x(), self._last_scene.y()),
+                                         (pos.x(), pos.y()))
             self._last_scene = pos
             self.rebuild()
             return
@@ -633,6 +743,22 @@ class RigCanvas(QGraphicsView):
             self.marquee_origin = None
             self._rubber_band.hide()
             return
+        if self.wall_origin is not None and event.button() == Qt.LeftButton:
+            a, b = self.wall_origin, self.mapToScene(event.position().toPoint())
+            self.wall_origin = self._wall_end = None
+            self._draw_overlays()
+            rect = QRectF(a, b).normalized()
+            if rect.width() >= self._threshold(4) and rect.height() >= self._threshold(4):
+                self.editor.add_collider(rect.x(), rect.y(), rect.width(), rect.height())
+            return
+        if self.tool is Tool.MEASURE and event.button() == Qt.LeftButton:
+            self._measure_release()
+            return
+        if self.drag_collider_id is not None:
+            self.drag_collider_id = None
+            self._last_scene = None
+            self._dragging = False
+            return
         rigid = self.rigid_pivot_id if self._drag_pushed else None
         clicked = self.rigid_pivot_id if not self._drag_pushed else None
         self.rigid_pivot_id = None
@@ -656,6 +782,90 @@ class RigCanvas(QGraphicsView):
             # Notify editor so Animate mode can bake the pose for the current frame.
             if hasattr(self.editor, "on_pose_edited"):
                 self.editor.on_pose_edited()
+
+    # -- measure tool / drawing overlays ----------------------------------
+
+    def _measure_point(self, pos: QPointF) -> QPointF:
+        """Snap onto a pivot (on any visible rig) under the cursor, else the raw point."""
+        for skeleton in self._skeletons():
+            pid = self._pivot_at(pos, skeleton)
+            if pid:
+                p = skeleton.pivots[pid]
+                return QPointF(p.x, p.y)
+        return QPointF(pos)
+
+    def _measure_press(self, pos: QPointF) -> None:
+        point = self._measure_point(pos)
+        if self._measure_waiting:  # second click of a click-click measure
+            self.measure_b = point
+            self._measure_waiting = False
+        else:
+            self.measure_a = self.measure_b = point
+            self._measure_dragging = True
+        self._draw_overlays()
+        self._report_measure()
+
+    def _measure_release(self) -> None:
+        if not self._measure_dragging:
+            return
+        self._measure_dragging = False
+        a, b = self.measure_a, self.measure_b
+        if a is not None and b is not None and hypot(b.x() - a.x(), b.y() - a.y()) < self._threshold(3):
+            # A click without a drag: the far end follows the mouse until the next click.
+            self._measure_waiting = True
+            self.editor.statusBar().showMessage("Measure: click the second point · Esc to clear")
+
+    def _report_measure(self) -> None:
+        a, b = self.measure_a, self.measure_b
+        if a is None or b is None:
+            return
+        dx, dy = b.x() - a.x(), b.y() - a.y()
+        self.editor.statusBar().showMessage(
+            f"Measure: {hypot(dx, dy):.1f} px   (Δx {abs(dx):.1f}, Δy {abs(dy):.1f})   · Esc to clear")
+
+    def _draw_overlays(self) -> None:
+        """Floor/Wall box preview and the measure line. Like the bone ghost,
+        these take no mouse input and are redrawn after every rebuild."""
+        for item in self._wall_items + self._measure_items:
+            if item.scene() is self.scene:
+                self.scene.removeItem(item)
+        self._wall_items, self._measure_items = [], []
+
+        if self.wall_origin is not None and self._wall_end is not None:
+            box = QGraphicsRectItem(QRectF(self.wall_origin, self._wall_end).normalized())
+            pen = QPen(PLASMA, 1.5, Qt.DashLine)
+            pen.setCosmetic(True)
+            box.setPen(pen)
+            fill = QColor(TEXT_MUTED)
+            fill.setAlpha(90)
+            box.setBrush(QBrush(fill, Qt.BDiagPattern))
+            self._add_overlay(box, self._wall_items)
+
+        a, b = self.measure_a, self.measure_b
+        if a is not None and b is not None:
+            line = QGraphicsLineItem(a.x(), a.y(), b.x(), b.y())
+            pen = QPen(PLASMA, 1.5, Qt.DashLine)
+            pen.setCosmetic(True)
+            line.setPen(pen)
+            self._add_overlay(line, self._measure_items)
+            for end in (a, b):
+                r = self._threshold(4)
+                dot = QGraphicsEllipseItem(end.x() - r, end.y() - r, r * 2, r * 2)
+                dot.setPen(pen)
+                dot.setBrush(QBrush(PLASMA))
+                self._add_overlay(dot, self._measure_items)
+            label = QGraphicsSimpleTextItem(f"{hypot(b.x() - a.x(), b.y() - a.y()):.1f} px")
+            label.setBrush(QBrush(TEXT))
+            label.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+            label.setPos((a.x() + b.x()) / 2, (a.y() + b.y()) / 2)
+            label.setTransform(QTransform.fromTranslate(8, -20))
+            self._add_overlay(label, self._measure_items)
+
+    def _add_overlay(self, item: QGraphicsItem, bucket: list) -> None:
+        item.setZValue(110)
+        item.setAcceptedMouseButtons(Qt.NoButton)
+        self.scene.addItem(item)
+        bucket.append(item)
 
     def _bone_origin_point(self) -> QPointF | None:
         origin = self.bone_origin
@@ -782,6 +992,12 @@ class RigCanvas(QGraphicsView):
         if (event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Escape) and self.tool is Tool.BONE
                 and self.bone_origin is not None):
             self._cancel_bone_draw()
+            return
+        if event.key() == Qt.Key_Escape and self.tool is Tool.MEASURE and self.measure_a is not None:
+            self.measure_a = self.measure_b = None
+            self._measure_dragging = self._measure_waiting = False
+            self._draw_overlays()
+            self.editor.statusBar().clearMessage()
             return
         super().keyPressEvent(event)
 

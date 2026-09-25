@@ -124,8 +124,11 @@ def render_frame(
     background: QColor | None = None,
     bounds: Bounds | None = None,
     pixmap_cache: dict[str, QPixmap] | None = None,
+    backdrop=None,
 ) -> QImage:
-    """Rasterize only bound image layers.
+    """Rasterize only bound image layers (plus `backdrop`, a project
+    Backdrop drawn behind them, if given). Floors/walls, bones and pivots
+    are editor-only and never drawn.
 
     `bounds`, when given, fixes the world-space box used for framing —
     pass the same box (see _animation_bounds) for every frame of a video
@@ -145,7 +148,7 @@ def render_frame(
         blank.fill(background if background is not None else QColor(0, 0, 0, 0))
         return blank
 
-    if not bound:
+    if not bound and backdrop is None:
         return _blank()
 
     if bounds is not None:
@@ -162,7 +165,7 @@ def render_frame(
         if pm.isNull():
             continue
         pixmaps.append((image, skeleton.image_transform(image), pm))
-    if not pixmaps:
+    if not pixmaps and backdrop is None:
         return _blank()
 
     if size is None:
@@ -188,6 +191,16 @@ def render_frame(
         ox /= scale
         oy /= scale
 
+    if backdrop is not None:
+        # Behind the characters, in the same scene coordinates they use.
+        bpm = _load_pixmap(backdrop.path, pixmap_cache)
+        if not bpm.isNull():
+            painter.save()
+            painter.translate(ox + backdrop.x, oy + backdrop.y)
+            painter.scale(backdrop.scale, backdrop.scale)
+            painter.drawPixmap(0, 0, bpm)
+            painter.restore()
+
     for image, t, pm in pixmaps:
         painter.save()
         painter.translate(ox + t.tx, oy + t.ty)
@@ -208,6 +221,7 @@ def _iter_rendered_frames(
     background: QColor | None,
     progress_callback: ProgressCallback | None,
     frame: Bounds | None = None,
+    backdrop=None,
 ):
     """Yield a rendered QImage per timeline frame, holding the last real
     pose for empty frames the same way playback does (`Animation.pose_for_display`)
@@ -223,7 +237,7 @@ def _iter_rendered_frames(
         resolve_frame(rigs, f)
         yield render_frame(
             skeletons, size=size, padding=padding, background=background,
-            bounds=bounds, pixmap_cache=pixmap_cache,
+            bounds=bounds, pixmap_cache=pixmap_cache, backdrop=backdrop,
         )
         if progress_callback is not None and not progress_callback(f + 1, n):
             raise ExportCancelled()
@@ -246,6 +260,7 @@ def export_transparent_webp(
     padding: int = 16,
     progress_callback: ProgressCallback | None = None,
     frame: Bounds | None = None,
+    backdrop=None,
 ) -> int:
     """Write a single animated WebP with a transparent background.
 
@@ -272,7 +287,7 @@ def export_transparent_webp(
             rigs, animation,
             size=_frame_size(frame) if frame else None,
             padding=0 if frame else padding, background=None,
-            progress_callback=progress_callback, frame=frame,
+            progress_callback=progress_callback, frame=frame, backdrop=backdrop,
         ):
             # QImage has no direct "give me PIL-compatible bytes" — round-trip
             # through a QBuffer (a real QIODevice). A raw io.BytesIO is NOT
@@ -316,6 +331,7 @@ def export_video_mp4(
     padding: int = 16,
     progress_callback: ProgressCallback | None = None,
     frame: Bounds | None = None,
+    backdrop=None,
 ) -> int:
     """Export MP4 via ffmpeg. `background` is 'black' or 'green'.
 
@@ -348,7 +364,7 @@ def export_video_mp4(
         try:
             for f, img in enumerate(_iter_rendered_frames(
                 rigs, animation, size=size, padding=padding, background=bg,
-                progress_callback=progress_callback, frame=frame,
+                progress_callback=progress_callback, frame=frame, backdrop=backdrop,
             )):
                 img.save(str(tmp_path / f"frame_{f:04d}.png"), "PNG")
                 n = f + 1

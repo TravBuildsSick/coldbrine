@@ -144,3 +144,50 @@ def test_remove_range_shifts_later_frames_left_and_shrinks_count():
     assert anim.set_frames() == [0, 5]
     assert anim.poses[0] == poses[0]
     assert anim.poses[5] == poses[8]
+
+
+def _arm_poses():
+    from bonerig.model import Skeleton
+    s = Skeleton()
+    upper = s.create_bone((0, 0), (100, 0))
+    lower = s.spawn_child_bone(upper.end_pivot_id, end_xy=(200, 0))
+    root, elbow, hand = upper.start_pivot_id, upper.end_pivot_id, lower.end_pivot_id
+    straight = {root: (0.0, 0.0), elbow: (100.0, 0.0), hand: (200.0, 0.0)}
+    raised = {root: (0.0, 0.0), elbow: (0.0, -100.0), hand: (0.0, -200.0)}  # swung 90° up
+    return s, root, elbow, hand, straight, raised
+
+
+def test_blended_gap_passes_through_keys_and_keeps_bone_length():
+    from math import hypot
+    s, root, elbow, hand, straight, raised = _arm_poses()
+    anim = Animation(frame_count=20)
+    anim.set_pose(0, straight)
+    anim.set_pose(10, raised)
+    assert anim.display_pose(0, s) == straight
+    mid = anim.display_pose(5, s)
+    # A raw position blend would put the elbow at (50, -50), ~71 from the
+    # root; swinging around the joint keeps it 100 away.
+    ex, ey = mid[elbow]
+    assert abs(hypot(ex, ey) - 100) < 1e-6
+    hx, hy = mid[hand]
+    assert abs(hypot(hx - ex, hy - ey) - 100) < 1e-6
+    assert mid[root] == (0.0, 0.0)
+
+
+def test_blend_takes_the_short_way_round():
+    from math import atan2, degrees
+    s, root, elbow, hand, _, _ = _arm_poses()
+    anim = Animation(frame_count=20)
+    anim.set_pose(0, {root: (0.0, 0.0), elbow: (-100.0, 1.0), hand: (-200.0, 2.0)})    # ~179°
+    anim.set_pose(10, {root: (0.0, 0.0), elbow: (-100.0, -1.0), hand: (-200.0, -2.0)})  # ~-179°
+    ex, ey = anim.display_pose(5, s)[elbow]
+    assert abs(abs(degrees(atan2(ey, ex))) - 180) < 2  # stays pointing left, no full spin
+
+
+def test_blend_gaps_off_holds_previous_set_frame():
+    s, root, elbow, hand, straight, raised = _arm_poses()
+    anim = Animation(frame_count=20, blend_gaps=False)
+    anim.set_pose(0, straight)
+    anim.set_pose(10, raised)
+    assert anim.display_pose(5, s) == straight
+    assert anim.display_pose(15, s) == raised

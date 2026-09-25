@@ -9,6 +9,7 @@ from .animation import (
 )
 from .bone import Bone
 from .bone_group import BoneGroup
+from .collider import Collider
 from .ease_curve import EaseCurve
 from .image_layer import ImageLayer
 from .limb import Limb, Motion
@@ -27,6 +28,7 @@ __all__ = [
     "solve_segment",
     "Bone",
     "BoneGroup",
+    "Collider",
     "EaseCurve",
     "ImageLayer",
     "Limb",

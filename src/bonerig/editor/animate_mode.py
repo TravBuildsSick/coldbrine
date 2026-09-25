@@ -9,4 +9,4 @@ class AnimateMode:
     def can_use(self, tool: Tool) -> bool:
         # Posing is done with the Select tool — drag pivots/bones, rotate via inspector.
         # Box select only changes the selection, so it is safe here too.
-        return tool in (Tool.SELECT, Tool.MARQUEE)
+        return tool in (Tool.SELECT, Tool.MARQUEE, Tool.MEASURE)

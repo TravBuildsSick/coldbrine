@@ -4,7 +4,8 @@ from PySide6.QtWidgets import QHBoxLayout, QPushButton, QWidget
 from .. import theme as theme_mod
 from .tools import Tool
 
-_LABELS = {Tool.SELECT: "Select", Tool.MARQUEE: "Box", Tool.BONE: "Bone", Tool.PIN: "Pin"}
+_LABELS = {Tool.SELECT: "Select", Tool.MARQUEE: "Box", Tool.BONE: "Bone", Tool.PIN: "Pin",
+           Tool.WALL: "Floor/Wall", Tool.MEASURE: "Measure"}
 
 
 class ToolPalette(QWidget):

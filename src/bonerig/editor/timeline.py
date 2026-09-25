@@ -455,6 +455,7 @@ class TimelineWidget(QWidget):
     play_toggled = Signal(bool)
     frame_count_changed = Signal(int)
     fps_changed = Signal(int)
+    blend_gaps_toggled = Signal(bool)
     copy_requested = Signal()
     paste_requested = Signal()
     frames_clear_requested = Signal(int, int)
@@ -597,6 +598,15 @@ class TimelineWidget(QWidget):
             "to preview motion while posing."
         )
         self.onion_btn.toggled.connect(self.onion_skin_toggled.emit)
+        self.blend_btn = QPushButton("Blend gaps")
+        self.blend_btn.setCheckable(True)
+        self.blend_btn.setChecked(True)
+        self.blend_btn.setToolTip(
+            "Empty frames between two Set frames show a smooth in-between —\n"
+            "joints swing and motion flows through each Set frame.\n"
+            "Off: an empty frame holds the Set frame before it."
+        )
+        self.blend_btn.toggled.connect(self._blend_toggled)
         self.onion_spin = QSpinBox()
         self.onion_spin.setRange(1, 5)
         self.onion_spin.setValue(1)
@@ -624,6 +634,7 @@ class TimelineWidget(QWidget):
         row.addWidget(self.fps_spin)
         row.addWidget(self.frame_label)
         row.addWidget(self.cancel_posing_btn)
+        row.addWidget(self.blend_btn)
         row.addWidget(self.onion_btn)
         row.addWidget(self.onion_spin)
         row.addStretch()
@@ -654,9 +665,11 @@ class TimelineWidget(QWidget):
         ease_mode: str = "global",
         scoped_available: bool = False,
         fps: float = 12.0,
+        blend_gaps: bool = True,
     ) -> None:
         self._block = True
         self.fps_spin.setValue(round(fps))
+        self.blend_btn.setChecked(blend_gaps)
         self._frame_count = max(1, frame_count)
         self._current = max(0, min(current, self._frame_count - 1))
         self._set_frames = set(set_frames)
@@ -683,6 +696,10 @@ class TimelineWidget(QWidget):
 
         self._scroll_to_current()
         self._block = False
+
+    def _blend_toggled(self, on: bool) -> None:
+        if not self._block:
+            self.blend_gaps_toggled.emit(on)
 
     def _fps_changed(self, value: int) -> None:
         if not self._block:

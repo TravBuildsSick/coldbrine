@@ -172,7 +172,11 @@ def test_capturing_resolved_pose_is_stable_under_reresolve():
     snapshot = capture_pose(rig_b.skeleton)
     resolve_frame([rig_a, rig_b], 0)
     resolve_frame([rig_a, rig_b], 3)
-    assert capture_pose(rig_b.skeleton) == snapshot
+    # Approximate: the target's in-between position (gap blending) isn't a
+    # round number, so re-applying the offset can differ in the last bit.
+    again = capture_pose(rig_b.skeleton)
+    assert again.keys() == snapshot.keys()
+    assert all(abs(again[k][0] - snapshot[k][0]) < 1e-9 and abs(again[k][1] - snapshot[k][1]) < 1e-9 for k in again)
 
 
 def test_release_trims_or_clears_the_span():

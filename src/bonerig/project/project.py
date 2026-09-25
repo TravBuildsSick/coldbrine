@@ -1,7 +1,7 @@
 from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
-from ..model import Animation, Skeleton
+from ..model import Animation, Collider, Skeleton
 from ..model.rig import Rig
 
 
@@ -21,6 +21,18 @@ class FrameBorder:
 
     def bounds(self) -> tuple[float, float, float, float]:
         return self.x, self.y, self.x + self.width, self.y + self.height
+
+
+@dataclass
+class Backdrop:
+    """A PNG shown behind everything on the canvas, placed with its top-left
+    at (x, y) and scaled uniformly. Editor reference only unless `export` is
+    set, in which case it's rendered as the animation's background."""
+    path: str
+    x: float = 0.0
+    y: float = 0.0
+    scale: float = 1.0
+    export: bool = True
 
 
 class Project:
@@ -43,14 +55,19 @@ class Project:
 
     def __init__(self, skeleton: Skeleton | None = None, animation: Animation | None = None,
                  *, rigs: list[Rig] | None = None, active_rig_id: str | None = None,
-                 path: Path | None = None, frame: FrameBorder | None = None) -> None:
+                 path: Path | None = None, frame: FrameBorder | None = None,
+                 colliders: list[Collider] | None = None, backdrop: Backdrop | None = None) -> None:
         if not rigs:
             rigs = [Rig(skeleton=skeleton or Skeleton(), animation=animation or Animation())]
         self.rigs: dict[str, Rig] = {r.id: r for r in rigs}
         self.active_rig_id = active_rig_id if active_rig_id in self.rigs else rigs[0].id
         self.path = path
         self.frame = frame
+        # Floors/walls and the backdrop are scene-level: shared by every rig.
+        self.colliders: list[Collider] = list(colliders or [])
+        self.backdrop = backdrop
         self.sync_timeline()
+        self.sync_obstacles()
 
     @property
     def active_rig(self) -> Rig:
@@ -79,7 +96,13 @@ class Project:
     def add_rig(self, rig: Rig) -> Rig:
         self.rigs[rig.id] = rig
         self.sync_timeline()
+        self.sync_obstacles()
         return rig
+
+    def sync_obstacles(self) -> None:
+        """Point every rig's skeleton at the project's one floors/walls list."""
+        for rig in self.rigs.values():
+            rig.skeleton.obstacles = self.colliders
 
     # -- the shared timeline ------------------------------------------------
 
@@ -95,6 +118,7 @@ class Project:
             anim.frame_count = count
             anim.fps = source.fps
             anim.easing = source.easing
+            anim.blend_gaps = source.blend_gaps
 
     def timeline_rigs(self) -> list[Rig]:
         """The rigs timeline edits act on: every visible one."""
@@ -114,6 +138,10 @@ class Project:
             anim.frame_count = count
             for f in [f for f in anim.poses if f >= count]:
                 del anim.poses[f]
+
+    def set_blend_gaps(self, enabled: bool) -> None:
+        for rig in self.rigs.values():
+            rig.animation.blend_gaps = enabled
 
     def set_fps(self, fps: float) -> None:
         for rig in self.rigs.values():

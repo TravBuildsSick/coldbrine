@@ -20,6 +20,28 @@ class Skeleton:
     images: dict[str, ImageLayer] = field(default_factory=dict)
     groups: dict[str, BoneGroup] = field(default_factory=dict)
     limbs: dict[str, Limb] = field(default_factory=dict)
+    # Pivots the current interactive drag keeps still (see _local_move);
+    # the drag-release settle() honours and then clears it.
+    _drag_fixed: set[str] = field(default_factory=set, repr=False, compare=False)
+    # The project's floors/walls (shared list, set by Project.sync_obstacles).
+    # Joints are kept out of them by solve() and every interactive drag.
+    obstacles: list = field(default_factory=list, repr=False, compare=False)
+
+    def collide(self, skip=()) -> bool:
+        """Push every joint that's inside a floor/wall out through its nearest
+        side. `skip` pivots stay put. Returns True if anything moved."""
+        if not self.obstacles:
+            return False
+        moved = False
+        for pid, pivot in self.pivots.items():
+            if pid in skip or pivot.on_bone in self.bones or pivot.pinned_to in self.pivots:
+                continue
+            for obstacle in self.obstacles:
+                x, y = obstacle.push_out(pivot.x, pivot.y)
+                if (x, y) != (pivot.x, pivot.y):
+                    pivot.set_position(x, y)
+                    moved = True
+        return moved
 
     def add_pivot(self, pivot: Pivot) -> Pivot:
         self.pivots[pivot.id] = pivot
@@ -117,9 +139,117 @@ class Skeleton:
     def translate_bone(self, bone_id: str, dx: float, dy: float) -> None:
         if bone_id not in self.bones:
             return
-        pivot_ids = self._pivots_of(self.subtree_bone_ids(bone_id))
-        self._translate_pivots(pivot_ids, dx, dy)
-        self.solve(pivot_ids)
+        self._local_move(self._pivots_of(self.subtree_bone_ids(bone_id)), dx, dy)
+
+    # -- local posing: what an interactive drag is allowed to move ----------
+    #
+    # A drag only disturbs the part of the rig it belongs to. Whatever hangs
+    # below the grabbed point comes along rigidly; the chain of joints above
+    # it bends, up to the nearest branch joint (3+ bones meet — a shoulder or
+    # hip hub) or the root, which stays put; the rest of the rig doesn't move.
+    # Before this, every other pivot was free, so each bone split its
+    # correction between both ends and pulling a hand dragged the whole body.
+
+    def downstream_pivots(self, pivot_id: str) -> set[str]:
+        """Every pivot hanging below `pivot_id`: the far ends of bones that
+        start there, and everything below those."""
+        out: set[str] = set()
+        stack = [pivot_id]
+        while stack:
+            pid = stack.pop()
+            for b in self.bones.values():
+                if b.start_pivot_id == pid and b.end_pivot_id not in out and b.end_pivot_id != pivot_id:
+                    out.add(b.end_pivot_id)
+                    stack.append(b.end_pivot_id)
+        return out
+
+    def _chain_above(self, pivot_id: str) -> list[str]:
+        """Joints above `pivot_id` that bend to follow it, nearest first,
+        ending with the joint that stays put (a branch joint or the root) —
+        or [] if nothing is above it."""
+        chain: list[str] = []
+        current = pivot_id
+        while True:
+            parent = next((b for b in self.bones.values() if b.end_pivot_id == current), None)
+            if parent is None:
+                return chain
+            joint = parent.start_pivot_id
+            if joint == pivot_id or joint in chain:
+                return chain
+            chain.append(joint)
+            is_root = not any(b.end_pivot_id == joint for b in self.bones.values())
+            if is_root or len(self.bones_for_pivot(joint)) >= 3:
+                return chain  # the last entry is the fixed base
+            current = joint
+
+    def _local_move(self, pivot_ids, dx: float, dy: float) -> None:
+        seeds = [pid for pid in dict.fromkeys(pivot_ids) if pid in self.pivots]
+        # A locked group is one rigid piece: touching any of it moves all of it.
+        for pid in list(seeds):
+            for bone in self.bones_for_pivot(pid):
+                group = self.group_for_bone(bone.id)
+                if group and group.locked:
+                    seeds.extend(p for p in self._pivots_of(group.bone_ids) if p not in seeds)
+        carried = set(seeds)
+        for pid in seeds:
+            carried |= self.downstream_pivots(pid)
+        self._translate_pivots(carried, dx, dy)
+        self.collide(skip=set(self.pivots) - carried)
+        chains = {pid: self._chain_above(pid) for pid in seeds}
+        bending = {j for chain in chains.values() for j in chain[:-1]} - carried
+        self._drag_fixed = set(self.pivots) - carried - bending
+        self.solve(carried, fixed=self._drag_fixed)
+        for pid, chain in chains.items():
+            if chain and chain[-1] not in carried:
+                self._limit_reach([*reversed(chain), pid], carried)
+        if self.collide(skip=self._drag_fixed):
+            self.solve(set(), iterations=12, fixed=self._drag_fixed)
+        self._apply_pins()
+
+    def _limit_reach(self, path: list[str], carried: set[str]) -> None:
+        """Walk a bent chain from its fixed base out to the grabbed point and
+        pull in any joint that ended up beyond its bone's longest stretch —
+        so a drag past arm's length straightens the arm and leaves the hand
+        short of the cursor, instead of stretching bones or pulling the base."""
+        for j, k in zip(path, path[1:]):
+            bone = next((b for b in self.bones.values()
+                         if {b.start_pivot_id, b.end_pivot_id} == {j, k}), None)
+            if bone is None:
+                return
+            pj, pk = self.pivots[j], self.pivots[k]
+            dx, dy = pk.x - pj.x, pk.y - pj.y
+            dist = hypot(dx, dy)
+            reach = bone.length * (1.0 + self.bone_give(bone))
+            if dist <= reach or dist < 1e-9:
+                continue
+            scale = reach / dist
+            sx, sy = pj.x + dx * scale - pk.x, pj.y + dy * scale - pk.y
+            # The grabbed point drags everything hanging off it along with it.
+            moving = carried if k == path[-1] else {k}
+            self._translate_pivots(moving, sx, sy)
+
+    def swing_bone(self, bone_id: str, from_xy: tuple[float, float], to_xy: tuple[float, float]) -> None:
+        """Rotate a bone about its start joint by the angle the pointer swept
+        from `from_xy` to `to_xy`, carrying everything below it. Nothing above
+        the bone moves — grabbing an upper arm swings the arm, not the body."""
+        bone = self.bones.get(bone_id)
+        if bone is None:
+            return
+        origin = self.pivots[bone.start_pivot_id]
+        ox, oy = origin.x, origin.y
+        turn = atan2(to_xy[1] - oy, to_xy[0] - ox) - atan2(from_xy[1] - oy, from_xy[0] - ox)
+        c, s = cos(turn), sin(turn)
+        moving = {bone.end_pivot_id} | self.downstream_pivots(bone.end_pivot_id)
+        moving.discard(bone.start_pivot_id)
+        for pid in moving:
+            p = self.pivots[pid]
+            rx, ry = p.x - ox, p.y - oy
+            p.set_position(ox + rx * c - ry * s, oy + rx * s + ry * c)
+        self._drag_fixed = set(self.pivots) - moving
+        # A swing into a floor/wall bends at the contact instead of passing through.
+        if self.collide(skip=self._drag_fixed):
+            self.solve(set(), iterations=12, fixed=self._drag_fixed)
+        self._apply_pins()
 
     def pin_pivot(self, pivot_id: str, target_pivot_id: str) -> bool:
         if pivot_id == target_pivot_id or pivot_id not in self.pivots or target_pivot_id not in self.pivots:
@@ -503,15 +633,33 @@ class Skeleton:
         b = self.pivots.get(bone.end_pivot_id)
         return max(a.elasticity if a else 0.0, b.elasticity if b else 0.0)
 
-    def solve(self, anchors, iterations: int = 24) -> None:
+    def attract(self, skip=()) -> set[str]:
+        """Pull joints near a magnetic floor/wall onto it (see Collider.attract).
+        Returns the pivots that moved."""
+        pulled: set[str] = set()
+        for obstacle in self.obstacles:
+            if obstacle.magnet <= 0:
+                continue
+            for pid, pivot in self.pivots.items():
+                if pid in skip or pivot.on_bone in self.bones or pivot.pinned_to in self.pivots:
+                    continue
+                x, y = obstacle.attract(pivot.x, pivot.y)
+                if (x, y) != (pivot.x, pivot.y):
+                    pivot.set_position(x, y)
+                    pulled.add(pid)
+        return pulled
+
+    def solve(self, anchors, iterations: int = 24, fixed=(), attract: bool = True) -> None:
         """Relax bones back toward their rest length; joints keep the slack, never the bones.
 
         `anchors` are pivots the user is holding — they never move. A bone's length is
         an invariant here: the only thing that flexes is how far a shared joint is
         allowed to drift from where each rigid bone would place it, governed by the
         joint pivot's elasticity with a gentle, progressively firmer pull-back.
+        `fixed` pivots stay exactly where they are, like anchor bones' ends.
         """
         held = set(anchors)
+        fixed = set(fixed)
 
         anchored: set[str] = set()
         for b in self.bones.values():
@@ -526,7 +674,8 @@ class Skeleton:
             # same bone, rather than being exempted from that bone's rigid
             # length the moment both ends look "fixed" for any reason.
             p = self.pivots.get(pid)
-            return bool(p and (pid in anchored or p.pinned_to in self.pivots or p.on_bone in self.bones))
+            return bool(p and (pid in anchored or pid in fixed or p.pinned_to in self.pivots
+                               or p.on_bone in self.bones))
 
         for _ in range(max(1, iterations)):
             self._apply_pins(skip=held)
@@ -574,7 +723,15 @@ class Skeleton:
                     mx, my = (a.x + b.x) * 0.5, (a.y + b.y) * 0.5
                     a.set_position(mx - ux * target * 0.5, my - uy * target * 0.5)
                     b.set_position(mx + ux * target * 0.5, my + uy * target * 0.5)
+            self.collide(skip=fixed | anchored)
         self._apply_pins(skip=held)
+        if attract and self.obstacles:
+            # Once per solve (not per iteration, which would compound it into
+            # a hard snap): magnetic floors pull nearby free joints on, then the
+            # rest of the rig re-settles around those grounded points.
+            grounded = self.attract(skip=held | fixed | anchored)
+            if grounded:
+                self.solve(held | grounded, iterations=8, fixed=fixed, attract=False)
 
     def _apply_pins(self, skip=()) -> None:
         skip = set(skip)
@@ -592,23 +749,25 @@ class Skeleton:
         self.move_bones_rigid([bone_id], dx, dy)
 
     def move_bones_rigid(self, bone_ids, dx: float, dy: float) -> None:
-        """Translate the given bones as one rigid group; the rest of the rig flexes at its joints."""
+        """Translate the given bones as one rigid group (and whatever hangs
+        below them); only the chains above them bend — see _local_move."""
         ids = [bid for bid in bone_ids if bid in self.bones]
         if not ids:
             return
-        own = self._pivots_of(ids)
-        self._translate_pivots(own, dx, dy)
-        self.solve(own)
+        self._local_move(self._pivots_of(ids), dx, dy)
 
     def drag_pivot(self, pivot_id: str, x: float, y: float) -> None:
         if pivot_id not in self.pivots:
             return
-        self.pivots[pivot_id].set_position(x, y)
-        self.solve({pivot_id})
+        p = self.pivots[pivot_id]
+        self._local_move([pivot_id], x - p.x, y - p.y)
 
     def settle(self) -> None:
-        """Run the solver to rest — call once when a drag ends for the elastic snap-back."""
-        self.solve(set(), iterations=60)
+        """Run the solver to rest — call once when a drag ends for the elastic
+        snap-back. Right after a drag, the part of the rig that drag kept
+        still stays still here too."""
+        fixed, self._drag_fixed = self._drag_fixed, set()
+        self.solve(set(), iterations=60, fixed=fixed)
 
     def resize_bone(self, bone_id: str, x: float, y: float, gap: float = 0.0) -> None:
         """Drag the length handle: aim the bone at (x, y) and set its length to reach it."""

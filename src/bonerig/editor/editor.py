@@ -22,6 +22,7 @@ from .tool_palette import ToolPalette
 from .tools import Tool
 from ..model import (
     Attachment,
+    Collider,
     EaseCurve,
     Limb,
     Rig,
@@ -33,7 +34,7 @@ from ..model import (
     solve_segment,
 )
 from ..project.project import Project
-from ..project.project import FrameBorder
+from ..project.project import Backdrop, FrameBorder
 from ..project.recent import add_recent
 from ..project.settings import get_block_compositing, get_show_frame_border, set_show_frame_border
 from ..x11 import set_block_compositing
@@ -291,6 +292,17 @@ class EditorWindow(QMainWindow):
         self.addAction(self.delete_action)
         self._lockable_actions.append(self.delete_action)
 
+        scene_menu = menubar.addMenu("Scene")
+        self._add_action(scene_menu, "Set Backdrop…", self.set_backdrop_dialog)
+        self._add_action(scene_menu, "Fit Backdrop to Frame Border", self.fit_backdrop_to_frame)
+        self._add_action(scene_menu, "Remove Backdrop", self.remove_backdrop)
+        self.backdrop_export_action = self._add_action(scene_menu, "Include Backdrop in Export",
+                                                       self._toggle_backdrop_export)
+        self.backdrop_export_action.setCheckable(True)
+        scene_menu.addSeparator()
+        self._add_action(scene_menu, "Draw Floor/Wall", lambda: self.set_tool(Tool.WALL))
+        self._add_action(scene_menu, "Measure", lambda: self.set_tool(Tool.MEASURE)).setShortcut("M")
+
         select_menu = menubar.addMenu("Select")
         self._add_action(select_menu, "Select All Bones", self.select_all_bones)
         self._add_action(select_menu, "Select None", self.select_none)
@@ -400,6 +412,15 @@ class EditorWindow(QMainWindow):
         self.px_spin = self._spin(-100000, 100000, 1)
         self.py_spin = self._spin(-100000, 100000, 1)
         self.elasticity_spin = self._spin(0.0, 1.0, 0.05)
+        self.magnet_spin = QSpinBox()
+        self.magnet_spin.setRange(0, 100)
+        self.magnet_spin.setSuffix(" %")
+        self.magnet_spin.setToolTip(
+            "Pulls nearby joints onto this surface when you let go of a drag and in Solve's\n"
+            "in-betweens, so feet stay planted. Higher = reaches further and pulls harder.\n"
+            "0 % = a plain solid surface. What you're dragging is never pulled."
+        )
+        self.magnet_spin.valueChanged.connect(self._set_collider_magnet)
         self.pin_label = QLabel("free")
         self.slide_spin = self._spin(0.0, 1.0, 0.02)
         self.slide_spin.valueChanged.connect(self._apply_slide)
@@ -489,6 +510,7 @@ class EditorWindow(QMainWindow):
         form.addRow(self.detach_btn)
         form.addRow(self.raise_btn)
         form.addRow(self.lower_btn)
+        form.addRow("Magnet", self.magnet_spin)
         apply_btn = QPushButton("Apply")
         apply_btn.clicked.connect(self.apply_inspector)
         form.addRow(apply_btn)
@@ -553,6 +575,7 @@ class EditorWindow(QMainWindow):
         self.timeline.play_toggled.connect(self._play_toggled)
         self.timeline.frame_count_changed.connect(self._set_frame_count)
         self.timeline.fps_changed.connect(self._set_fps)
+        self.timeline.blend_gaps_toggled.connect(self._set_blend_gaps)
         self.timeline.copy_requested.connect(self.copy_frames)
         self.timeline.paste_requested.connect(self.paste_frames)
         self.timeline.frames_clear_requested.connect(self._clear_frame_range)
@@ -680,7 +703,10 @@ class EditorWindow(QMainWindow):
                                      attached_to=copy.deepcopy(r.attached_to))
             for rid, r in self.project.rigs.items()
         }
-        self._undo_stack.append((rigs, self.project.active_rig_id))
+        # Floors/walls and the backdrop are scene-level, so they're snapshotted
+        # alongside the rigs.
+        self._undo_stack.append((rigs, self.project.active_rig_id,
+                                 copy.deepcopy(self.project.colliders), copy.deepcopy(self.project.backdrop)))
         del self._undo_stack[:-50]
         self._update_undo_action()
 
@@ -690,7 +716,12 @@ class EditorWindow(QMainWindow):
     def undo(self) -> None:
         if not self._undo_stack:
             return
-        self.project.rigs, self.project.active_rig_id = self._undo_stack.pop()
+        rigs, active, colliders, backdrop = self._undo_stack.pop()
+        self.project.rigs, self.project.active_rig_id = rigs, active
+        self.project.colliders[:] = colliders  # same list object every skeleton points at
+        self.project.backdrop = backdrop
+        self.project.sync_obstacles()
+        self._sync_backdrop_action()
         self.selection.clear()
         self._refresh_all()
         self._update_undo_action()
@@ -700,6 +731,14 @@ class EditorWindow(QMainWindow):
         if not self.mode.allows_structure_changes:
             return
         skeleton = self.project.skeleton
+        collider = self._selected_collider()
+        if collider is not None:
+            self.push_undo()
+            self.project.colliders.remove(collider)
+            self.selection.clear()
+            self._refresh_all()
+            self.statusBar().showMessage("Deleted floor/wall")
+            return
         if self.selection.image_id in skeleton.images:
             self.push_undo()
             skeleton.remove_image(self.selection.image_id)
@@ -731,6 +770,7 @@ class EditorWindow(QMainWindow):
         self._undo_stack.clear()
         self._update_undo_action()
         self._refresh_all()
+        self._sync_backdrop_action()
         self._mark_saved()
 
     def open_project(self) -> None:
@@ -752,6 +792,7 @@ class EditorWindow(QMainWindow):
         self._undo_stack.clear()
         self._update_undo_action()
         self._refresh_all()
+        self._sync_backdrop_action()
         self._mark_saved()
         if project.path:
             add_recent(str(path))
@@ -1517,6 +1558,126 @@ class EditorWindow(QMainWindow):
         image.z_index += direction
         self.canvas.rebuild()
 
+    def _selected_collider(self) -> Collider | None:
+        cid = self.selection.collider_id
+        return next((c for c in self.project.colliders if c.id == cid), None) if cid else None
+
+    def select_collider(self, collider_id: str) -> None:
+        self.selection.clear()
+        self.selection.collider_id = collider_id
+        self._after_selection_change()
+
+    def add_collider(self, x: float, y: float, width: float, height: float) -> None:
+        if not self.mode.allows_structure_changes:
+            return
+        self.push_undo()
+        collider = Collider(x, y, width, height)
+        self.project.colliders.append(collider)
+        self.push_rigs_out_of_colliders()
+        self.canvas.rebuild()
+        self.select_collider(collider.id)
+        self.statusBar().showMessage(
+            "Floor/Wall added — joints can't enter it. Set Magnet in the inspector to keep feet planted.")
+
+    def push_rigs_out_of_colliders(self) -> None:
+        """Joints a new or moved floor/wall now overlaps get pushed out, and
+        the rig settles around them."""
+        for rig in self.project.rigs.values():
+            if rig.skeleton.collide():
+                rig.skeleton.solve(set(), iterations=24)
+
+    def _set_collider_magnet(self, percent: int) -> None:
+        collider = self._selected_collider()
+        if collider is None or not self.mode.allows_structure_changes:
+            return
+        self.push_undo(coalesce=f"magnet:{collider.id}")
+        collider.magnet = percent / 100.0
+        self.canvas._style_selection()
+
+    # -- backdrop -------------------------------------------------------------
+
+    def set_backdrop_dialog(self) -> None:
+        path = get_open_path(self, "Set Backdrop", "image", PNG_FILTERS, accept_label="Set Backdrop",
+                             start_dir=self._project_dir(), project_dir=self._project_dir())
+        if not path:
+            return
+        from PySide6.QtGui import QImageReader
+        size = QImageReader(str(path)).size()
+        if not size.isValid():
+            QMessageBox.warning(self, "Set Backdrop", f"Couldn't read {path.name} as an image.")
+            return
+        self.push_undo()
+        self.project.backdrop = Backdrop(str(path), export=self.project.backdrop.export
+                                         if self.project.backdrop else True)
+        if self.project.frame is not None:
+            self.fit_backdrop_to_frame(quiet=True)
+        else:
+            # Natural size, centred on what's in view.
+            centre = self.canvas.mapToScene(self.canvas.viewport().rect().center())
+            self.project.backdrop.x = centre.x() - size.width() / 2
+            self.project.backdrop.y = centre.y() - size.height() / 2
+        self.canvas.rebuild()
+        self._sync_backdrop_action()
+        self.statusBar().showMessage(f"Backdrop set to {path.name}")
+
+    def fit_backdrop_to_frame(self, quiet: bool = False) -> None:
+        """Scale the backdrop to cover the frame border exactly (cropping the
+        overflow evenly), so it fills every exported frame."""
+        backdrop, frame = self.project.backdrop, self.project.frame
+        if backdrop is None or frame is None:
+            if not quiet:
+                self.statusBar().showMessage("Needs both a backdrop and a frame border (Edit ▸ Frame Border…)")
+            return
+        from PySide6.QtGui import QImageReader
+        size = QImageReader(backdrop.path).size()
+        if not size.isValid():
+            return
+        if not quiet:
+            self.push_undo()
+        backdrop.scale = max(frame.width / size.width(), frame.height / size.height())
+        backdrop.x = frame.x + (frame.width - size.width() * backdrop.scale) / 2
+        backdrop.y = frame.y + (frame.height - size.height() * backdrop.scale) / 2
+        self.canvas.rebuild()
+        if not quiet:
+            self.statusBar().showMessage("Backdrop fitted to the frame border")
+
+    def remove_backdrop(self) -> None:
+        if self.project.backdrop is None:
+            return
+        self.push_undo()
+        self.project.backdrop = None
+        self.canvas.rebuild()
+        self._sync_backdrop_action()
+        self.statusBar().showMessage("Backdrop removed")
+
+    def _toggle_backdrop_export(self) -> None:
+        if self.project.backdrop is None:
+            self._sync_backdrop_action()
+            self.statusBar().showMessage("Set a backdrop first (Scene ▸ Set Backdrop…)")
+            return
+        self.project.backdrop.export = self.backdrop_export_action.isChecked()
+        self.statusBar().showMessage("Backdrop will be the export background" if self.project.backdrop.export
+                                     else "Backdrop is editor-only — exports won't include it")
+
+    def _sync_backdrop_action(self) -> None:
+        backdrop = self.project.backdrop
+        self.backdrop_export_action.setChecked(bool(backdrop and backdrop.export))
+
+    def _export_frame_and_backdrop(self):
+        """(frame bounds, backdrop) for an export. With the backdrop exported
+        and no frame border, the backdrop itself becomes the frame, so the
+        whole picture is in shot."""
+        backdrop = self.project.backdrop if self.project.backdrop and self.project.backdrop.export else None
+        if self.project.frame is not None:
+            return self.project.frame.bounds(), backdrop
+        if backdrop is not None:
+            from PySide6.QtGui import QImageReader
+            size = QImageReader(backdrop.path).size()
+            if size.isValid():
+                return (backdrop.x, backdrop.y, backdrop.x + size.width() * backdrop.scale,
+                        backdrop.y + size.height() * backdrop.scale), backdrop
+        return None, backdrop
+
     def select_image(self, image_id: str) -> None:
         self.selection.select_image(image_id)
         self._after_selection_change()
@@ -1703,6 +1864,7 @@ class EditorWindow(QMainWindow):
         pivot = skeleton.pivots.get(self.selection.pivot_id) if single_pivot and not bone else None
         multi_pivots = len(self.selection.pivot_ids) >= 2 and not bone
         image = skeleton.images.get(self.selection.image_id) if self.selection.image_id else None
+        collider = self._selected_collider()
         extra = len(self.selection.bone_ids) - 1
         if bone:
             n_piv = len(self.selection.pivot_ids)
@@ -1714,12 +1876,21 @@ class EditorWindow(QMainWindow):
             self.inspector.setTitle(f"{len(self.selection.pivot_ids)} pivots")
         elif image:
             self.inspector.setTitle(f"Image · {image.name}" + ("  (attached)" if image.bound else "  (free)"))
+        elif collider:
+            self.inspector.setTitle(f"Floor/Wall · {collider.width:.0f}×{collider.height:.0f}")
         else:
             self.inspector.setTitle("Nothing selected")
         structural_target = bone is not None or pivot is not None or multi_pivots
-        self.actions_box.setVisible(structural_target or image is not None)
+        self.actions_box.setVisible(structural_target or image is not None or collider is not None)
         can_edit = self.mode.allows_structure_changes
-        self.action_delete_btn.setEnabled(can_edit and (structural_target or image is not None))
+        self.action_delete_btn.setEnabled(can_edit and (structural_target or image is not None
+                                                        or collider is not None))
+        self._form.setRowVisible(self.magnet_spin, collider is not None)
+        if collider is not None:
+            self.magnet_spin.blockSignals(True)
+            self.magnet_spin.setValue(round(collider.magnet * 100))
+            self.magnet_spin.blockSignals(False)
+            self.magnet_spin.setEnabled(can_edit)
         self.action_flip_h_btn.setEnabled(can_edit and structural_target)
         self.action_flip_v_btn.setEnabled(can_edit and structural_target)
         self.action_group_btn.setEnabled(can_edit and bool(self.selection.bone_ids))
@@ -2267,6 +2438,7 @@ class EditorWindow(QMainWindow):
             ease_mode=self._ease_mode,
             scoped_available=self._posing_locked,
             fps=anim.fps,
+            blend_gaps=anim.blend_gaps,
         )
 
     def _on_timeline_frame(self, frame: int) -> None:
@@ -2414,6 +2586,13 @@ class EditorWindow(QMainWindow):
         self._refresh_timeline()
         end = start + length - 1
         self.statusBar().showMessage(f"Pasted {length} frame(s) at {start}" + (f"–{end}" if end > start else ""))
+
+    def _set_blend_gaps(self, enabled: bool) -> None:
+        self.project.set_blend_gaps(enabled)
+        if self.mode.name == "Animate":
+            self._apply_anim_frame(self._anim_frame)
+        self.statusBar().showMessage("Empty frames now blend between Set frames" if enabled
+                                     else "Empty frames now hold the previous Set frame")
 
     def _set_fps(self, fps: int) -> None:
         self.project.set_fps(float(fps))
@@ -2626,12 +2805,13 @@ class EditorWindow(QMainWindow):
         if not selected:
             return
         from ..viewport.export import export_transparent_webp
+        export_frame, export_backdrop = self._export_frame_and_backdrop()
         progress = self._make_export_progress("Exporting WebP…", self.project.animation.frame_count)
         try:
             n = export_transparent_webp(
                 list(self.project.rigs.values()), self.project.animation, Path(selected),
                 progress_callback=self._export_progress_callback(progress),
-                frame=self.project.frame.bounds() if self.project.frame else None,
+                frame=export_frame, backdrop=export_backdrop,
             )
             progress.close()
             if n:
@@ -2660,6 +2840,7 @@ class EditorWindow(QMainWindow):
             return
         bg = "green" if choice == QMessageBox.Yes else "black"
         from ..viewport.export import export_video_mp4
+        export_frame, export_backdrop = self._export_frame_and_backdrop()
         progress = self._make_export_progress("Exporting MP4…", self.project.animation.frame_count)
         try:
             n = export_video_mp4(
@@ -2668,7 +2849,7 @@ class EditorWindow(QMainWindow):
                 Path(selected),
                 background=bg,
                 progress_callback=self._export_progress_callback(progress),
-                frame=self.project.frame.bounds() if self.project.frame else None,
+                frame=export_frame, backdrop=export_backdrop,
             )
             progress.close()
             if n:

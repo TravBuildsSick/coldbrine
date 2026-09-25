@@ -2,9 +2,10 @@ from __future__ import annotations
 import json
 import shutil
 from pathlib import Path
-from ..model import Animation, Attachment, Bone, BoneGroup, EaseCurve, ImageLayer, Limb, Motion, Pivot, Rig, Skeleton
+from ..model import (Animation, Attachment, Bone, BoneGroup, Collider, EaseCurve, ImageLayer, Limb, Motion, Pivot,
+    Rig, Skeleton)
 from ..model.pivot import new_id
-from .project import FrameBorder, Project
+from .project import Backdrop, FrameBorder, Project
 
 _PIVOT_FIELDS = {"x", "y", "id", "pinned_to", "elasticity", "on_bone", "on_bone_t"}
 _BONE_FIELDS = {"id", "name", "start_pivot_id", "end_pivot_id", "length", "rotation",
@@ -84,6 +85,7 @@ def _animation_dict(anim: Animation) -> dict:
             for frame, pose in anim.poses.items()
         },
         "easing": anim.easing.to_dict(),
+        "blend_gaps": anim.blend_gaps,
     }
 
 
@@ -107,6 +109,7 @@ def _load_animation(raw: dict | None) -> Animation:
         poses=poses,
         rest_pose=rest,
         easing=EaseCurve.from_dict(raw.get("easing")),
+        blend_gaps=bool(raw.get("blend_gaps", True)),
     )
 
 
@@ -268,7 +271,44 @@ def _dict(project: Project, base: Path | None = None) -> dict:
         "active_rig": project.active_rig_id,
         "frame": vars(project.frame) if project.frame else None,
         "rigs": [_rig_dict(rig, base) for rig in project.rigs.values()],
+        "colliders": [vars(c) for c in project.colliders],
+        "backdrop": _backdrop_dict(project.backdrop, base),
     }
+
+
+def _backdrop_dict(backdrop: Backdrop | None, base: Path | None) -> dict | None:
+    if backdrop is None:
+        return None
+    d = dict(vars(backdrop))
+    if base is not None:
+        try:
+            d["path"] = Path(backdrop.path).resolve().relative_to(base.resolve()).as_posix()
+        except ValueError:
+            pass
+    return d
+
+
+def _load_backdrop(raw: dict | None, base: Path | None) -> Backdrop | None:
+    if not raw or not raw.get("path"):
+        return None
+    try:
+        backdrop = Backdrop(**{k: v for k, v in raw.items() if k in {"path", "x", "y", "scale", "export"}})
+    except TypeError:
+        return None
+    if base is not None and not Path(backdrop.path).is_absolute() and (base / backdrop.path).is_file():
+        backdrop.path = str((base / backdrop.path).resolve())
+    return backdrop
+
+
+def _load_colliders(raw) -> list[Collider]:
+    out = []
+    for c in raw or []:
+        try:
+            out.append(Collider(**{k: float(v) if k != "id" else v for k, v in c.items()
+                                   if k in {"x", "y", "width", "height", "id", "magnet"}}))
+        except (TypeError, ValueError):
+            continue
+    return out
 
 
 def save_project(project: Project, path: Path) -> None:
@@ -303,7 +343,8 @@ def load_project(path: Path) -> Project:
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise ValueError(f"{path.name} isn't a BoneRig project, or is damaged ({exc!r})") from exc
     return Project(rigs=rigs, active_rig_id=data.get("active_rig"), path=path,
-                   frame=_load_frame(data.get("frame")))
+                   frame=_load_frame(data.get("frame")), colliders=_load_colliders(data.get("colliders")),
+                   backdrop=_load_backdrop(data.get("backdrop"), base))
 
 
 def load_rigs(path: Path) -> list[Rig]:
