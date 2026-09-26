@@ -1,9 +1,8 @@
-import json
 from pathlib import Path
 
-from bonerig.model import Animation, Attachment, Rig, Skeleton, capture_pose, resolve_frame
-from bonerig.project.project import Project
-from bonerig.project.serializer import load_project, save_project
+from coldbrine.model import Animation, Attachment, Rig, Skeleton, capture_pose, resolve_frame
+from coldbrine.project.project import Project
+from coldbrine.project.serializer import load_project, save_project
 
 
 def _arm(origin=(0.0, 0.0), name="Arm"):
@@ -14,37 +13,6 @@ def _arm(origin=(0.0, 0.0), name="Arm"):
     return s, upper, lower
 
 
-def test_v3_file_loads_as_one_rig_project(tmp_path: Path):
-    s, upper, lower = _arm()
-    v3 = {
-        "version": 3,
-        "skeleton": {
-            "name": "Old",
-            "pivots": [vars(p) for p in s.pivots.values()],
-            "bones": [{k: v for k, v in vars(b).items()} for b in s.bones.values()],
-            "images": [], "groups": [], "limbs": [],
-        },
-        "animation": {"frame_count": 10, "fps": 8.0, "rest_pose": {}, "poses": {"3": {upper.start_pivot_id: [1, 2]}}},
-    }
-    path = tmp_path / "old.json"
-    path.write_text(json.dumps(v3), encoding="utf-8")
-
-    project = load_project(path)
-    assert len(project.rigs) == 1
-    assert project.skeleton.name == "Old"
-    assert set(project.skeleton.bones) == {upper.id, lower.id}
-    assert project.animation.frame_count == 10
-    assert project.animation.poses[3][upper.start_pivot_id] == (1.0, 2.0)
-    assert project.active_rig.attached_to is None
-
-    # ...and re-saving it upgrades to v4 without losing anything.
-    save_project(project, path)
-    again = load_project(path)
-    assert json.loads(path.read_text())["version"] == 4
-    assert set(again.skeleton.bones) == {upper.id, lower.id}
-    assert again.animation.poses[3][upper.start_pivot_id] == (1.0, 2.0)
-
-
 def test_v4_roundtrip_keeps_every_rig_active_id_and_attachment(tmp_path: Path):
     a, a_upper, _ = _arm(name="A")
     b, b_upper, _ = _arm((500, 0), name="B")
@@ -53,7 +21,7 @@ def test_v4_roundtrip_keeps_every_rig_active_id_and_attachment(tmp_path: Path):
     rig_b.attached_to = Attachment(rig_a.id, a_upper.end_pivot_id, b_upper.start_pivot_id, 4, 9)
     project = Project(rigs=[rig_a, rig_b], active_rig_id=rig_b.id)
 
-    path = tmp_path / "multi.json"
+    path = tmp_path / "multi.cold"
     save_project(project, path)
     loaded = load_project(path)
 
@@ -222,21 +190,12 @@ def test_remove_rig_releases_followers_and_keeps_one_rig():
 
 
 def test_active_flag_and_frame_border_roundtrip(tmp_path: Path):
-    from bonerig.project.project import FrameBorder
+    from coldbrine.project.project import FrameBorder
     rig_a, rig_b, _, _ = _two_rigs_attached()
     rig_b.active = False
     project = Project(rigs=[rig_a, rig_b], frame=FrameBorder(640, 360, -10, 20))
-    path = tmp_path / "p.json"
+    path = tmp_path / "p.cold"
     save_project(project, path)
     loaded = load_project(path)
     assert loaded.rigs[rig_a.id].active and not loaded.rigs[rig_b.id].active
     assert loaded.frame == FrameBorder(640, 360, -10, 20)
-
-    # v4 written before these keys existed still loads: all visible, no frame.
-    data = json.loads(path.read_text())
-    del data["frame"]
-    for r in data["rigs"]:
-        del r["active"]
-    path.write_text(json.dumps(data))
-    older = load_project(path)
-    assert older.frame is None and all(r.active for r in older.rigs.values())

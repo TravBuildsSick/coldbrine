@@ -1,7 +1,11 @@
 from __future__ import annotations
+import atexit
 import json
 import shutil
+import tempfile
+import zipfile
 from pathlib import Path
+from typing import Callable
 from ..model import (Animation, Attachment, Bone, BoneGroup, Collider, EaseCurve, ImageLayer, Limb, Motion, Pivot,
     Rig, Skeleton)
 from ..model.pivot import new_id
@@ -113,47 +117,44 @@ def _load_animation(raw: dict | None) -> Animation:
     )
 
 
-def _image_dict(image: ImageLayer, base: Path | None) -> dict:
-    """Image paths inside the file's own folder are stored relative to it,
-    so a project folder can be moved or shared without breaking its art."""
+# Maps an image's on-disk path to what gets stored in the file (see _Embedder).
+Embed = Callable[[str], str]
+
+
+def _image_dict(image: ImageLayer, embed: Embed | None) -> dict:
     d = dict(vars(image))
-    if base is not None and image.path:
-        try:
-            d["path"] = Path(image.path).resolve().relative_to(base.resolve()).as_posix()
-        except ValueError:
-            pass
+    if embed is not None and image.path:
+        d["path"] = embed(image.path)
     return d
 
 
-def _resolve_image_path(image: ImageLayer, base: Path | None) -> None:
-    # Only when the file really is there: older files stored paths relative
-    # to wherever the app was launched, and those are left as they were.
-    if base is not None and image.path and not Path(image.path).is_absolute():
-        candidate = (base / image.path).resolve()
-        if candidate.is_file():
-            image.path = str(candidate)
+def _load_images(raws, extracted: dict[str, str]) -> list[ImageLayer]:
+    images = []
+    for raw in raws:
+        image = _load_image(raw)
+        image.path = extracted.get(image.path, image.path)
+        images.append(image)
+    return images
 
 
-def _skeleton_dict(s: Skeleton, base: Path | None = None) -> dict:
+def _skeleton_dict(s: Skeleton, embed: Embed | None = None) -> dict:
     return {
         "name": s.name,
         "pivots": [vars(p) for p in s.pivots.values()],
         "bones": [_bone_dict(b) for b in s.bones.values()],
-        "images": [_image_dict(i, base) for i in s.images.values()],
+        "images": [_image_dict(i, embed) for i in s.images.values()],
         "groups": [vars(g) for g in s.groups.values()],
         "limbs": [_limb_dict(l) for l in s.limbs.values()],
     }
 
 
-def _load_skeleton(raw: dict, base: Path | None = None) -> Skeleton:
+def _load_skeleton(raw: dict, extracted: dict[str, str]) -> Skeleton:
     skeleton = Skeleton(name=raw.get("name", "Character"))
     for p in raw.get("pivots", []):
         skeleton.add_pivot(Pivot(**{k: v for k, v in p.items() if k in _PIVOT_FIELDS}))
     for b in raw.get("bones", []):
         skeleton.add_bone(Bone(**{k: v for k, v in b.items() if k in _BONE_FIELDS}))
-    for i in raw.get("images", []):
-        image = _load_image(i)
-        _resolve_image_path(image, base)
+    for image in _load_images(raw.get("images", []), extracted):
         skeleton.images[image.id] = image
     for g in raw.get("groups", []):
         group = BoneGroup(**{k: v for k, v in g.items() if k in _GROUP_FIELDS})
@@ -183,19 +184,19 @@ def _load_frame(raw: dict | None) -> FrameBorder | None:
     return frame if frame.width > 0 and frame.height > 0 else None
 
 
-def _rig_dict(rig: Rig, base: Path | None = None) -> dict:
+def _rig_dict(rig: Rig, embed: Embed | None = None) -> dict:
     return {
         "id": rig.id,
-        "skeleton": _skeleton_dict(rig.skeleton, base),
+        "skeleton": _skeleton_dict(rig.skeleton, embed),
         "animation": _animation_dict(rig.animation),
         "attached_to": vars(rig.attached_to) if rig.attached_to else None,
         "active": rig.active,
     }
 
 
-def _load_rig_entry(raw: dict, base: Path | None) -> Rig:
+def _load_rig_entry(raw: dict, extracted: dict[str, str]) -> Rig:
     kwargs = {
-        "skeleton": _load_skeleton(raw.get("skeleton") or {}, base),
+        "skeleton": _load_skeleton(raw.get("skeleton") or {}, extracted),
         "animation": _load_animation(raw.get("animation")),
         "attached_to": _load_attachment(raw.get("attached_to")),
         "active": bool(raw.get("active", True)),
@@ -238,65 +239,165 @@ def _fresh_ids(data):
     return remap(data)
 
 
-def _write_json(path: Path, payload: dict) -> None:
+# -- the .cold container -------------------------------------------------------
+# A .cold file is a zip: manifest.json (what kind of file it is), data.json
+# (everything below, as JSON) and images/ holding a copy of every image the
+# data refers to, so one file carries its own art.
+
+_FORMAT_VERSION = 1
+_MANIFEST = "manifest.json"
+_DATA = "data.json"
+_IMAGE_DIR = "images/"
+_extract_dirs: list[str] = []
+
+
+class _Embedder:
+    """Collects the image files a save should carry. embed() returns the
+    name to store in place of the on-disk path; a file that isn't there
+    keeps its path and is reported in `missing`."""
+
+    def __init__(self) -> None:
+        self.files: dict[str, Path] = {}
+        self.missing: list[str] = []
+        self._names: dict[Path, str] = {}
+
+    def embed(self, path: str) -> str:
+        src = Path(path)
+        if not src.is_file():
+            self.missing.append(src.name)
+            return path
+        src = src.resolve()
+        if src in self._names:
+            return self._names[src]
+        name, n = f"{_IMAGE_DIR}{src.name}", 2
+        while name in self.files:
+            name, n = f"{_IMAGE_DIR}{src.stem}-{n}{src.suffix}", n + 1
+        self.files[name] = src
+        self._names[src] = name
+        return name
+
+
+def _write_cold(path: Path, kind: str, payload: dict, embedder: _Embedder) -> list[str]:
     """Write via a temp file + rename, so a crash or full disk mid-save
-    leaves the previous file intact instead of a truncated one."""
+    leaves the previous file intact instead of a truncated one. Returns
+    image names that couldn't be embedded."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    tmp.replace(path)
-
-
-def _read_json(path: Path) -> dict:
+    manifest = {"format": "coldbrine", "version": _FORMAT_VERSION, "type": kind}
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError) as exc:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(_MANIFEST, json.dumps(manifest, indent=2))
+            zf.writestr(_DATA, json.dumps(payload, indent=2))
+            for name, src in embedder.files.items():
+                zf.write(src, name, compress_type=zipfile.ZIP_STORED)  # PNGs are already compressed
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return embedder.missing
+
+
+def _open_cold(path: Path) -> zipfile.ZipFile:
+    try:
+        zf = zipfile.ZipFile(path)
+    except OSError as exc:
         raise ValueError(f"Couldn't read {Path(path).name}: {exc}") from exc
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"{Path(path).name} isn't valid JSON ({exc.msg}, line {exc.lineno})") from exc
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"{Path(path).name} isn't a Coldbrine file") from exc
+    try:
+        manifest = json.loads(zf.read(_MANIFEST))
+    except (KeyError, ValueError) as exc:
+        zf.close()
+        raise ValueError(f"{Path(path).name} isn't a Coldbrine file") from exc
+    if not isinstance(manifest, dict) or manifest.get("format") != "coldbrine":
+        zf.close()
+        raise ValueError(f"{Path(path).name} isn't a Coldbrine file")
+    if manifest.get("version", 0) > _FORMAT_VERSION:
+        zf.close()
+        raise ValueError(f"{Path(path).name} was saved by a newer version of Coldbrine")
+    return zf
+
+
+def _read_data(zf: zipfile.ZipFile, path: Path) -> dict:
+    try:
+        data = json.loads(zf.read(_DATA))
+    except KeyError as exc:
+        raise ValueError(f"{Path(path).name} is damaged (no {_DATA})") from exc
+    except (zipfile.BadZipFile, OSError, ValueError) as exc:
+        raise ValueError(f"{Path(path).name} is damaged ({exc})") from exc
     if not isinstance(data, dict):
-        raise ValueError(f"{Path(path).name} isn't a BoneRig file")
+        raise ValueError(f"{Path(path).name} isn't a Coldbrine file")
     return data
 
 
-def _dict(project: Project, base: Path | None = None) -> dict:
+def read_data(path: Path) -> dict:
+    """The file's data.json, without unpacking any images."""
+    with _open_cold(path) as zf:
+        return _read_data(zf, path)
+
+
+def _cleanup_extracted() -> None:
+    for d in _extract_dirs:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _read_cold(path: Path) -> tuple[dict, dict[str, str]]:
+    """(data, extracted): the file's data plus a map from each embedded
+    image's stored name to a real file on disk the renderer can open.
+    Images are unpacked into a temp folder that lives until the app exits,
+    since the open project keeps pointing at them (and re-saving copies
+    them back in)."""
+    with _open_cold(path) as zf:
+        data = _read_data(zf, path)
+        extracted: dict[str, str] = {}
+        members = [n for n in zf.namelist() if n.startswith(_IMAGE_DIR) and not n.endswith("/")]
+        if members:
+            if not _extract_dirs:
+                atexit.register(_cleanup_extracted)
+            out = Path(tempfile.mkdtemp(prefix="coldbrine_"))
+            _extract_dirs.append(str(out))
+            for n in members:
+                # Flatten to the base name: a crafted "images/../../x" can't escape the folder.
+                target = out / f"{len(extracted)}_{Path(n).name}"
+                try:
+                    target.write_bytes(zf.read(n))
+                except (zipfile.BadZipFile, OSError) as exc:
+                    raise ValueError(f"{Path(path).name} is damaged ({exc})") from exc
+                extracted[n] = str(target)
+    return data, extracted
+
+
+def _dict(project: Project, embed: Embed | None = None) -> dict:
     # v4: every rig is written the same way — a one-rig project is just a
-    # one-element list. Each entry's skeleton/animation shape is exactly
-    # v3's top-level shape, so the per-rig reader is also the v3 reader.
-    # "frame" and each rig's "active" are optional on load, so v4 files
-    # written before they existed still open unchanged.
+    # one-element list. "frame" and each rig's "active" are optional on load.
     return {
         "version": 4,
         "active_rig": project.active_rig_id,
         "frame": vars(project.frame) if project.frame else None,
-        "rigs": [_rig_dict(rig, base) for rig in project.rigs.values()],
+        "rigs": [_rig_dict(rig, embed) for rig in project.rigs.values()],
         "colliders": [vars(c) for c in project.colliders],
-        "backdrop": _backdrop_dict(project.backdrop, base),
+        "backdrop": _backdrop_dict(project.backdrop, embed),
     }
 
 
-def _backdrop_dict(backdrop: Backdrop | None, base: Path | None) -> dict | None:
+def _backdrop_dict(backdrop: Backdrop | None, embed: Embed | None) -> dict | None:
     if backdrop is None:
         return None
     d = dict(vars(backdrop))
-    if base is not None:
-        try:
-            d["path"] = Path(backdrop.path).resolve().relative_to(base.resolve()).as_posix()
-        except ValueError:
-            pass
+    if embed is not None:
+        d["path"] = embed(backdrop.path)
     return d
 
 
-def _load_backdrop(raw: dict | None, base: Path | None) -> Backdrop | None:
+def _load_backdrop(raw: dict | None, extracted: dict[str, str]) -> Backdrop | None:
     if not raw or not raw.get("path"):
         return None
     try:
         backdrop = Backdrop(**{k: v for k, v in raw.items() if k in {"path", "x", "y", "scale", "export"}})
     except TypeError:
         return None
-    if base is not None and not Path(backdrop.path).is_absolute() and (base / backdrop.path).is_file():
-        backdrop.path = str((base / backdrop.path).resolve())
+    backdrop.path = extracted.get(backdrop.path, backdrop.path)
     return backdrop
 
 
@@ -311,9 +412,11 @@ def _load_colliders(raw) -> list[Collider]:
     return out
 
 
-def save_project(project: Project, path: Path) -> None:
-    path = Path(path)
-    _write_json(path, _dict(project, path.parent))
+def save_project(project: Project, path: Path) -> list[str]:
+    """Write the project with every image embedded. Returns image names
+    that couldn't be embedded (their files were missing)."""
+    embedder = _Embedder()
+    return _write_cold(path, "coldbrine-project", _dict(project, embedder.embed), embedder)
 
 
 def project_snapshot(project: Project) -> str:
@@ -328,23 +431,18 @@ def load_project(path: Path) -> Project:
     holding that rig (with no path, so Save asks where to put the project
     rather than overwriting the rig file)."""
     path = Path(path)
-    data = _read_json(path)
-    if data.get("type") == "bonerig-rig":
-        return Project(rigs=load_rigs(path))
-    if data.get("type") == "bonerig-limb":
+    data, extracted = _read_cold(path)
+    if data.get("type") == "coldbrine-rig":
+        return Project(rigs=_rigs_from(data, extracted, path))
+    if data.get("type") == "coldbrine-limb":
         raise ValueError(f"{path.name} is a limb file — use File ▸ Import Limb to add it to a rig")
-    base = path.parent
     try:
-        if "rigs" not in data:
-            # v1-v3: a single top-level skeleton + animation is a one-rig project.
-            rig = Rig(skeleton=_load_skeleton(data["skeleton"], base), animation=_load_animation(data.get("animation")))
-            return Project(rigs=[rig], path=path)
-        rigs = [_load_rig_entry(raw, base) for raw in data["rigs"]]
+        rigs = [_load_rig_entry(raw, extracted) for raw in data["rigs"]]
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
-        raise ValueError(f"{path.name} isn't a BoneRig project, or is damaged ({exc!r})") from exc
+        raise ValueError(f"{path.name} isn't a Coldbrine project, or is damaged ({exc!r})") from exc
     return Project(rigs=rigs, active_rig_id=data.get("active_rig"), path=path,
                    frame=_load_frame(data.get("frame")), colliders=_load_colliders(data.get("colliders")),
-                   backdrop=_load_backdrop(data.get("backdrop"), base))
+                   backdrop=_load_backdrop(data.get("backdrop"), extracted))
 
 
 def load_rigs(path: Path) -> list[Rig]:
@@ -353,24 +451,26 @@ def load_rigs(path: Path) -> list[Rig]:
     many times as you like. Attachments between rigs of the same project
     file are kept."""
     path = Path(path)
-    data = _read_json(path)
+    data, extracted = _read_cold(path)
+    return _rigs_from(data, extracted, path)
+
+
+def _rigs_from(data: dict, extracted: dict[str, str], path: Path) -> list[Rig]:
     kind = data.get("type")
-    if kind == "bonerig-limb":
+    if kind == "coldbrine-limb":
         raise ValueError(f"{path.name} is a limb file — use File ▸ Import Limb instead")
-    if kind == "bonerig-rig" and "skeleton" in data:
+    if kind == "coldbrine-rig" and "skeleton" in data:
         raws = [{"skeleton": data["skeleton"], "animation": data.get("animation")}]
-    elif kind == "bonerig-rig":
-        # v1 rig file: a bare slice of bones, no animation.
+    elif kind == "coldbrine-rig":
+        # A selection rig file (save_rig): a bare slice of bones, no animation.
         raws = [{"skeleton": {"name": data.get("name", path.stem), "pivots": data.get("pivots", []),
                               "bones": data.get("bones", []), "images": data.get("images", [])}}]
     elif isinstance(data.get("rigs"), list):
         raws = data["rigs"]
-    elif "skeleton" in data:
-        raws = [{"skeleton": data["skeleton"], "animation": data.get("animation")}]
     else:
-        raise ValueError(f"{path.name} isn't a BoneRig rig or project file")
+        raise ValueError(f"{path.name} isn't a Coldbrine rig or project file")
     try:
-        rigs = [_load_rig_entry(raw, path.parent) for raw in _fresh_ids(raws)]
+        rigs = [_load_rig_entry(raw, extracted) for raw in _fresh_ids(raws)]
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise ValueError(f"{path.name} is damaged ({exc!r})") from exc
     ids = {r.id for r in rigs}
@@ -383,77 +483,49 @@ def load_rigs(path: Path) -> list[Rig]:
 def clone_rig(rig: Rig) -> Rig:
     """An independent copy of `rig` — skeleton, images and animation — with
     fresh ids. Its attachment is dropped: the copy starts free."""
-    dup = _load_rig_entry(_fresh_ids(_rig_dict(rig)), None)
+    dup = _load_rig_entry(_fresh_ids(_rig_dict(rig)), {})
     dup.attached_to = None
     return dup
 
 
-def _bundle_images(images, path: Path) -> tuple[list[dict], list[str]]:
-    """Copy each image into a `<stem>_images/` folder beside `path` and
-    point at it relatively. Returns (image dicts, names that couldn't be copied)."""
-    image_dicts: list[dict] = []
-    missing: list[str] = []
-    asset_dir = path.parent / f"{path.stem}_images"
-    for img in images:
-        d = dict(vars(img))
-        src = Path(img.path)
-        if src.is_file():
-            asset_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, asset_dir / src.name)
-            d["path"] = f"{path.stem}_images/{src.name}"
-        else:
-            missing.append(src.name)
-        image_dicts.append(d)
-    return image_dicts, missing
-
-
-def save_rig_file(rig: Rig, path: Path, include_images: bool) -> list[str]:
+def save_rig_file(rig: Rig, path: Path) -> list[str]:
     """Write a whole rig — skeleton, images, groups, limbs and its
     animation — to a rig file (v2). Returns image names that couldn't be
-    bundled."""
-    path = Path(path)
-    skeleton = _skeleton_dict(rig.skeleton, path.parent)
-    missing: list[str] = []
-    if include_images:
-        skeleton["images"], missing = _bundle_images(rig.skeleton.images.values(), path)
+    embedded."""
+    embedder = _Embedder()
     payload = {
-        "type": "bonerig-rig",
+        "type": "coldbrine-rig",
         "version": 2,
         "name": rig.skeleton.name,
-        "skeleton": skeleton,
+        "skeleton": _skeleton_dict(rig.skeleton, embedder.embed),
         "animation": _animation_dict(rig.animation),
     }
-    _write_json(path, payload)
-    return missing
+    return _write_cold(path, "coldbrine-rig", payload, embedder)
 
 
-# -- rig files: a reusable slice of a skeleton, optionally with its images ----
+# -- rig files: a reusable slice of a skeleton, with its images ---------------
 
-def save_rig(skeleton: Skeleton, path: Path, bone_ids, include_images: bool) -> list[str]:
-    """Write the given bones (+ their pivots) to a rig file. When include_images is
-    set, attached images are copied into a sibling `<stem>_images/` folder and
-    referenced relatively. Returns a list of image names that could not be copied."""
-    path = Path(path)
+def save_rig(skeleton: Skeleton, path: Path, bone_ids) -> list[str]:
+    """Write the given bones (+ their pivots and attached images) to a rig
+    file. Returns image names that couldn't be embedded."""
     pivots, bones, images = skeleton.extract(bone_ids)
-    image_dicts, missing = _bundle_images(images, path) if include_images else ([], [])
-
+    embedder = _Embedder()
     payload = {
-        "type": "bonerig-rig",
+        "type": "coldbrine-rig",
         "version": 1,
         "pivots": [vars(p) for p in pivots],
         "bones": [_bone_dict(b) for b in bones],
-        "images": image_dicts,
+        "images": [_image_dict(i, embedder.embed) for i in images],
     }
-    _write_json(path, payload)
-    return missing
+    return _write_cold(path, "coldbrine-rig", payload, embedder)
 
 
 def load_rig(path: Path):
-    """Parse a rig file into (pivots, bones, images) lists. Relative image paths
-    are resolved against the rig file's folder so the renderer finds them."""
+    """Parse a rig file into (pivots, bones, images) lists, with embedded
+    images unpacked where the renderer can find them."""
     path = Path(path)
-    data = _read_json(path)
-    if data.get("type") == "bonerig-limb":
+    data, extracted = _read_cold(path)
+    if data.get("type") == "coldbrine-limb":
         raise ValueError(f"{path.name} is a limb file — use File ▸ Import Limb instead")
     if "rigs" in data or "skeleton" in data:
         # A v2 rig file or a project: take the active (or only) rig's skeleton.
@@ -464,20 +536,15 @@ def load_rig(path: Path):
             data = next((r for r in rigs if r.get("id") == data.get("active_rig")), rigs[0]).get("skeleton", {})
     pivots = [Pivot(**{k: v for k, v in p.items() if k in _PIVOT_FIELDS}) for p in data.get("pivots", [])]
     bones = [Bone(**{k: v for k, v in b.items() if k in _BONE_FIELDS}) for b in data.get("bones", [])]
-    images = []
-    for i in data.get("images", []):
-        image = _load_image(i)
-        _resolve_image_path(image, path.parent)
-        images.append(image)
-    return pivots, bones, images
+    return pivots, bones, _load_images(data.get("images", []), extracted)
 
 
 # -- limb files: a saved, mountable, reusable subtree + its Motions ---------
 
-def save_limb(skeleton: Skeleton, path: Path, limb: Limb, include_images: bool) -> list[str]:
+def save_limb(skeleton: Skeleton, path: Path, limb: Limb) -> list[str]:
     """Write a Limb — its subtree (bones, their pivots, the mount pivot
-    itself) plus every Motion recorded for it — to a file. Mirrors
-    save_rig's asset-bundling behavior for images.
+    itself) plus every Motion recorded for it — to a file, with its images
+    embedded the same way save_rig does.
 
     The mount pivot is included explicitly via extract()'s pivot_ids
     parameter, since — once mounted — it's a host pivot extract() would
@@ -493,25 +560,22 @@ def save_limb(skeleton: Skeleton, path: Path, limb: Limb, include_images: bool) 
     step here uses plain list comprehensions specifically to preserve it;
     don't swap any of them for a set or an unordered dict.
     """
-    path = Path(path)
     pivots, bones, images = skeleton.extract(
         limb.bone_ids, pivot_ids=[limb.mount_pivot_id]
     )
-    image_dicts, missing = _bundle_images(images, path) if include_images else ([], [])
-
+    embedder = _Embedder()
     payload = {
-        "type": "bonerig-limb",
+        "type": "coldbrine-limb",
         "version": 1,
         "name": limb.name,
         "mount_pivot_id": limb.mount_pivot_id,
         "first_joint_pivot_id": limb.first_joint_pivot_id,
         "pivots": [vars(p) for p in pivots],
         "bones": [_bone_dict(b) for b in bones],
-        "images": image_dicts,
+        "images": [_image_dict(i, embedder.embed) for i in images],
         "motions": [_motion_dict(m) for m in limb.motions],
     }
-    _write_json(path, payload)
-    return missing
+    return _write_cold(path, "coldbrine-limb", payload, embedder)
 
 
 def load_limb(path: Path):
@@ -522,16 +586,11 @@ def load_limb(path: Path):
     since a fresh copy gets entirely new ids.
     """
     path = Path(path)
-    data = _read_json(path)
-    if data.get("type") != "bonerig-limb":
+    data, extracted = _read_cold(path)
+    if data.get("type") != "coldbrine-limb":
         raise ValueError(f"{path.name} isn't a limb file")
     pivots = [Pivot(**{k: v for k, v in p.items() if k in _PIVOT_FIELDS}) for p in data.get("pivots", [])]
     bones = [Bone(**{k: v for k, v in b.items() if k in _BONE_FIELDS}) for b in data.get("bones", [])]
-    images = []
-    for i in data.get("images", []):
-        image = _load_image(i)
-        _resolve_image_path(image, path.parent)
-        images.append(image)
     motions = [_load_motion(m) for m in data.get("motions", [])]
     return (
         data.get("name", path.stem),
@@ -539,7 +598,7 @@ def load_limb(path: Path):
         data.get("first_joint_pivot_id"),
         pivots,
         bones,
-        images,
+        _load_images(data.get("images", []), extracted),
         motions,
     )
 

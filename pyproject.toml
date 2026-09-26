@@ -1,5 +1,5 @@
 [project]
-name = "bonerig"
+name = "coldbrine"
 version = "0.1.0"
 description = "A Python-first 2D skeletal rigging editor."
 readme = "README.md"
@@ -7,7 +7,7 @@ requires-python = ">=3.12"
 dependencies = ["PySide6>=6.8", "Pillow>=10"]
 
 [project.scripts]
-bonerig = "bonerig:main"
+coldbrine = "coldbrine:main"
 
 [dependency-groups]
 dev = ["pytest>=8"]

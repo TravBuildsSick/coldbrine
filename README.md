@@ -1,6 +1,6 @@
-# BoneRig
+# Coldbrine
 
-Python-first 2D bone rigging and animation editor.
+Python-first 2D skeletal rigging and animation editor.
 
 ## Current scope
 
@@ -15,12 +15,12 @@ Python-first 2D bone rigging and animation editor.
 - **Duplicate** a selection of bones/pivots/images as a detached copy with fresh names; **Flip H / Flip V** (`H` / `V`) mirrors a selection (or the selected image) about its own bounding box.
 - PNG attachments are free-floating layers until bound to ≥2 pivots, at which point they track and scale with those joints. Each image gets a unique display name, has independent **Scale X / Scale Y** and **Flip H / Flip V** while free (baked in permanently, even after attaching), and shows up in the left tree's asset list. The inspector prefills likely attachment points by looking at which pivots actually sit under the image.
 - **Multiple rigs per project**: add a new empty rig, duplicate one (animation included), or add every rig out of another rig/project file — each gets fresh IDs, so the same file can be added repeatedly. **Fuse** permanently merges one rig into another at a chosen pivot pair; **Attach** (Shift-drag a pivot onto another rig's pivot in Animate mode) makes one rig follow another from that frame on, until dragged away again.
-- **Save Rig… / Add Rig from File… / Save Selected Bones as Rig… / Merge Rig File into Active Rig…**: save a whole rig (skeleton + animation, optionally bundling its attached PNGs) or just a bone selection, and bring rig/project files back in as new rigs or grafted into the active one, always with fresh IDs.
+- **Save Rig… / Add Rig from File… / Save Selected Bones as Rig… / Merge Rig File into Active Rig…**: save a whole rig (skeleton + animation + its attached PNGs) or just a bone selection, and bring rig/project files back in as new rigs or grafted into the active one, always with fresh IDs.
 - **Limbs**: save a reusable bone/pivot/image subtree with a mount pivot, optionally carrying recorded **Motions** that replay in the limb's own local frame regardless of where it ends up mounted (see `ANIMATE_MVP_SPEC.md` for the full mechanism).
-- Projects serialize to JSON (`project/serializer.py`), versioned and legacy-tolerant; files are written atomically (temp file + rename) so a crash mid-save can't corrupt them. Unsaved changes are tracked by content, with a save/discard/cancel prompt before New, Open, or closing the window.
+- Projects, rigs and limbs save as `.cold` files (`project/serializer.py`): a zip holding `manifest.json`, the data as `data.json`, and every attached image under `images/`, so one file is fully portable. Files are written atomically (temp file + rename) so a crash mid-save can't corrupt them. Unsaved changes are tracked by content, with a save/discard/cancel prompt before New, Open, or closing the window.
 - **Floors & walls** (Floor/Wall tool, Edit mode): drag out a box that joints can't enter — drags, Solve and gap-blending all keep limbs out of it, and it's shared by every rig. Give one a **Magnet** strength (inspector, 0–100 %) and nearby joints get pulled onto its surface when you let go of a drag and in Solve's in-betweens, so feet stay planted; the joint you're dragging is never pulled, so you can still lift a foot on purpose. Floors/walls are editor-only and never appear in exports. Select one to move it or delete it.
 - **Backdrop** (Scene ▸ Set Backdrop…): a PNG shown behind everything. It's fitted to the frame border if there is one (Scene ▸ Fit Backdrop to Frame Border refits it later). With **Scene ▸ Include Backdrop in Export** on, it becomes the background of WebP/MP4 exports — and with no frame border set, the backdrop's own area becomes the exported frame.
-- A themed, in-app **file browser** replaces the OS file dialogs everywhere (open/save/import/export): places sidebar (standard folders, current project folder, recently-used folders), breadcrumbs, list/thumbnail views, and a preview pane that shows PNGs and summarizes BoneRig JSON files before you open them.
+- A themed, in-app **file browser** replaces the OS file dialogs everywhere (open/save/import/export): places sidebar (standard folders, current project folder, recently-used folders), breadcrumbs, list/thumbnail views, and a preview pane that shows PNGs and summarizes Coldbrine `.cold` files before you open them.
 
 ### Animate mode
 
@@ -39,7 +39,7 @@ Python-first 2D bone rigging and animation editor.
 On some X11 setups (seen with an older NVIDIA card on the legacy 470 driver, KWin 6, and a large/high-res screen), the desktop compositor makes every canvas repaint cost roughly 100 ms regardless of what's being drawn, which slows dragging to a few frames a second. Two settings address this (Settings…, both on by default):
 
 - **GPU-accelerated canvas (OpenGL)** — draws the canvas via `QOpenGLWidget` (4× multisampled) instead of Qt's software rasterizer. Falls back to software drawing automatically on headless platforms (no effect on the test suite). Toggling it applies immediately, no restart needed.
-- **Pause desktop effects while BoneRig is open** — sets KWin's `_KDE_NET_WM_BLOCK_COMPOSITING` hint (via `libX11` through `ctypes`, no extra dependency) so the compositor suspends itself while the window is open and resumes automatically when it closes. X11/KWin only; other window managers and platforms ignore it harmlessly. This affects the whole desktop while BoneRig is open (blur/transparency/etc. pause too) — turn it off to keep those and rely on the GPU canvas alone.
+- **Pause desktop effects while Coldbrine is open** — sets KWin's `_KDE_NET_WM_BLOCK_COMPOSITING` hint (via `libX11` through `ctypes`, no extra dependency) so the compositor suspends itself while the window is open and resumes automatically when it closes. X11/KWin only; other window managers and platforms ignore it harmlessly. This affects the whole desktop while Coldbrine is open (blur/transparency/etc. pause too) — turn it off to keep those and rely on the GPU canvas alone.
 
 Measured together on the setup above: about 4 fps (freezes up to ~3s) before, 42–45 fps after. See `apply_block_compositing` in `editor/editor.py`, `set_gpu_rendering` in `viewport/canvas.py`, and `x11.py`.
 
@@ -49,13 +49,13 @@ Animation evaluation beyond Solve's linear/eased in-betweening, IK, skin deforma
 
 ```bash
 uv sync
-uv run bonerig
+uv run coldbrine
 ```
 
 Or:
 
 ```bash
-python -m bonerig
+python -m coldbrine
 ```
 
 ```bash

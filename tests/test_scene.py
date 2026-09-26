@@ -1,8 +1,8 @@
 from pathlib import Path
 
-from bonerig.model import Collider, Rig, Skeleton
-from bonerig.project.project import Backdrop, Project
-from bonerig.project.serializer import load_project, save_project
+from coldbrine.model import Collider, Rig, Skeleton
+from coldbrine.project.project import Backdrop, Project
+from coldbrine.project.serializer import load_project, save_project
 
 
 def _leg():
@@ -51,11 +51,12 @@ def test_colliders_and_backdrop_roundtrip(tmp_path: Path):
     art.write_bytes(b"not really a png")
     project = Project(rigs=[Rig(skeleton=s)], colliders=[Collider(1, 2, 3, 4, magnet=0.5)],
                       backdrop=Backdrop(str(art), x=5, y=6, scale=2.0, export=False))
-    path = tmp_path / "scene.json"
+    path = tmp_path / "scene.cold"
     save_project(project, path)
     loaded = load_project(path)
     c = loaded.colliders[0]
     assert (c.x, c.y, c.width, c.height, c.magnet) == (1, 2, 3, 4, 0.5)
     assert loaded.skeleton.obstacles is loaded.colliders
     b = loaded.backdrop
-    assert (Path(b.path), b.x, b.y, b.scale, b.export) == (art.resolve(), 5, 6, 2.0, False)
+    assert (b.x, b.y, b.scale, b.export) == (5, 6, 2.0, False)
+    assert Path(b.path).read_bytes() == b"not really a png"

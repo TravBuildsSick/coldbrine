@@ -1,10 +1,13 @@
 import struct
+import zipfile
 import zlib
 from pathlib import Path
 
-from bonerig.model import Skeleton
-from bonerig.project.project import Project
-from bonerig.project.serializer import load_project, load_rig, save_project, save_rig
+import pytest
+
+from coldbrine.model import Skeleton
+from coldbrine.project.project import Project
+from coldbrine.project.serializer import load_project, load_rig, save_project, save_rig
 
 
 def _write_png(path: Path) -> None:
@@ -179,7 +182,7 @@ def test_serializer_roundtrip_preserves_sharing_and_elasticity(tmp_path: Path):
     s, parent, child = _chain()
     s.pivots[child.start_pivot_id].elasticity = 0.3
     child.locked = True
-    path = tmp_path / "rig.json"
+    path = tmp_path / "rig.cold"
     save_project(Project(skeleton=s), path)
     loaded = load_project(path).skeleton
 
@@ -197,7 +200,7 @@ def test_roundtrip_images_and_bone_pins(tmp_path: Path):
     img = s.add_image("hero.png", 10, 20)
     s.attach_image_layer(img.id, [host.start_pivot_id, host.end_pivot_id])
 
-    path = tmp_path / "rig.json"
+    path = tmp_path / "rig.cold"
     save_project(Project(skeleton=s), path)
     loaded = load_project(path).skeleton
 
@@ -359,7 +362,7 @@ def test_image_scale_xy_survives_roundtrip_and_attach(tmp_path: Path):
     # binding derives the placement transform (uniform); content pre-stretch is untouched
     assert img.scale_x == 2.0 and img.scale_y == 0.5
 
-    path = tmp_path / "rig.json"
+    path = tmp_path / "rig.cold"
     save_project(Project(skeleton=s), path)
     loaded = load_project(path).skeleton
     limg = next(iter(loaded.images.values()))
@@ -387,14 +390,14 @@ def test_add_image_dedupes_names():
 def test_save_rig_lone_roundtrip(tmp_path: Path):
     s, parent, child = _chain()
     child.anchor = True
-    path = tmp_path / "r.json"
-    assert save_rig(s, path, [parent.id, child.id], include_images=False) == []
+    path = tmp_path / "r.cold"
+    assert save_rig(s, path, [parent.id, child.id]) == []
     pivots, bones, images = load_rig(path)
     assert len(bones) == 2 and len(pivots) == 3 and images == []
     assert any(b.anchor for b in bones)
 
 
-def test_save_rig_bundles_images(tmp_path: Path):
+def test_save_rig_embeds_images(tmp_path: Path):
     src = tmp_path / "hero.png"
     _write_png(src)
     s = Skeleton()
@@ -402,27 +405,56 @@ def test_save_rig_bundles_images(tmp_path: Path):
     img = s.add_image(str(src), 0, 0)
     s.attach_image_layer(img.id, [host.start_pivot_id, host.end_pivot_id])
 
-    path = tmp_path / "out" / "rig.json"
-    missing = save_rig(s, path, [host.id], include_images=True)
+    path = tmp_path / "out" / "rig.cold"
+    missing = save_rig(s, path, [host.id])
     assert missing == []
-    assert (path.parent / "rig_images" / "hero.png").is_file()
+    assert list(path.parent.iterdir()) == [path]  # no sibling image folder
+    art = src.read_bytes()
+    src.unlink()  # the rig file alone must be enough
 
     pivots, bones, images = load_rig(path)
     assert len(images) == 1
-    assert Path(images[0].path).is_absolute() and Path(images[0].path).is_file()
+    assert Path(images[0].path).read_bytes() == art
 
 
-def test_load_legacy_project_with_constraint(tmp_path: Path):
-    path = tmp_path / "legacy.json"
-    path.write_text(
-        '{"version":1,"skeleton":{"name":"C",'
-        '"pivots":[{"x":0,"y":0,"id":"p1","pinned_to":null},{"x":50,"y":0,"id":"p2","pinned_to":null}],'
-        '"bones":[{"id":"b1","name":"B","start_pivot_id":"p1","end_pivot_id":"p2","length":50,'
-        '"rotation":0,"parent_id":null,"children":[],"attachment_ids":[],'
-        '"constraint":{"enabled":true,"minimum":-10,"maximum":10}}],"attachments":[]}}',
-        encoding="utf-8",
-    )
-    s = load_project(path).skeleton
-    assert s.bones["b1"].length == 50
-    assert not s.bones["b1"].locked
-    assert s.pivots["p1"].elasticity == 0.15  # default filled in for legacy pivots
+def test_project_file_carries_its_images(tmp_path: Path):
+    a, b = tmp_path / "a" / "hero.png", tmp_path / "b" / "hero.png"
+    for f, colour in ((a, 1), (b, 2)):
+        f.parent.mkdir()
+        _write_png(f)
+        f.write_bytes(f.read_bytes() + bytes([colour]))  # same name, different art
+    s = Skeleton()
+    bone = s.create_bone((0, 0), (100, 0))
+    for f in (a, b, a):  # a is used twice: stored once
+        img = s.add_image(str(f), 0, 0)
+        s.attach_image_layer(img.id, [bone.start_pivot_id, bone.end_pivot_id])
+    path = tmp_path / "out" / "hero.cold"
+    assert save_project(Project(skeleton=s), path) == []
+
+    with zipfile.ZipFile(path) as zf:
+        assert sorted(zf.namelist()) == ["data.json", "images/hero-2.png", "images/hero.png", "manifest.json"]
+    art = {f: f.read_bytes() for f in (a, b)}
+    a.unlink()
+    b.unlink()
+
+    loaded = load_project(path).skeleton
+    got = [Path(i.path).read_bytes() for i in loaded.images.values()]
+    assert got == [art[a], art[b], art[a]]
+
+
+def test_missing_image_is_reported_and_keeps_its_path(tmp_path: Path):
+    s = Skeleton()
+    bone = s.create_bone((0, 0), (100, 0))
+    img = s.add_image(str(tmp_path / "gone.png"), 0, 0)
+    s.attach_image_layer(img.id, [bone.start_pivot_id, bone.end_pivot_id])
+    path = tmp_path / "p.cold"
+    assert save_project(Project(skeleton=s), path) == ["gone.png"]
+    assert next(iter(load_project(path).skeleton.images.values())).path == str(tmp_path / "gone.png")
+
+
+@pytest.mark.parametrize("content", [b'{"version": 4, "rigs": []}', b"garbage"])
+def test_non_cold_files_are_rejected(tmp_path: Path, content: bytes):
+    path = tmp_path / "x.cold"
+    path.write_bytes(content)
+    with pytest.raises(ValueError, match="isn't a Coldbrine file"):
+        load_project(path)

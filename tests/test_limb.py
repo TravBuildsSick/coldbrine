@@ -5,10 +5,10 @@ semantics, and the limb file round trip."""
 from math import hypot
 from pathlib import Path
 
-from bonerig.model import Animation, Limb, Skeleton, capture_motion, capture_pose, insert_motion
-from bonerig.model.local_frame import mount_frame, world_to_local
-from bonerig.model.pivot import Pivot
-from bonerig.project.serializer import load_limb, save_limb
+from coldbrine.model import Animation, Limb, Skeleton, capture_motion, capture_pose, insert_motion
+from coldbrine.model.local_frame import mount_frame, world_to_local
+from coldbrine.model.pivot import Pivot
+from coldbrine.project.serializer import load_limb, save_limb
 
 
 def _arm(mount_xy=(0.0, 0.0), joint_xy=(0.0, -40.0), hand_xy=(0.0, -80.0)):
@@ -160,8 +160,8 @@ def test_save_and_load_limb_file_roundtrip(tmp_path: Path):
     anim.set_pose(4, capture_pose(s))
     capture_motion(s, anim, limb, "Wave", 0, 4)
 
-    path = tmp_path / "arm.json"
-    missing = save_limb(s, path, limb, include_images=False)
+    path = tmp_path / "arm.cold"
+    missing = save_limb(s, path, limb)
     assert missing == []
 
     name, mount_id, joint_id, pivots, bones, images, motions = load_limb(path)

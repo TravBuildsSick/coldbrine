@@ -79,11 +79,11 @@ class SettingsDialog(QDialog):
         self.gpu_canvas.setChecked(get_gpu_canvas())
         self.gpu_canvas.toggled.connect(self._set_gpu_canvas)
         root.addWidget(self.gpu_canvas)
-        self.block_compositing = QCheckBox("Pause desktop effects while BoneRig is open")
+        self.block_compositing = QCheckBox("Pause desktop effects while Coldbrine is open")
         self.block_compositing.setToolTip(
             "Asks KDE's compositor to pause while this window is open — makes the canvas\n"
             "many times smoother on slower graphics setups. Desktop effects and window\n"
-            "transparency come back as soon as BoneRig closes. No effect outside KDE/X11."
+            "transparency come back as soon as Coldbrine closes. No effect outside KDE/X11."
         )
         self.block_compositing.setChecked(get_block_compositing())
         self.block_compositing.toggled.connect(self._set_block_compositing)

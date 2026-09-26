@@ -358,7 +358,7 @@ def export_video_mp4(
     if frame is not None:
         size, padding = _frame_size(frame, even=True), 0
 
-    with tempfile.TemporaryDirectory(prefix="bonerig_export_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="coldbrine_export_") as tmp:
         tmp_path = Path(tmp)
         n = 0
         try:

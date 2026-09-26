@@ -1,4 +1,4 @@
-# BoneRig — Animate Mode + Render MVP Spec
+# Coldbrine — Animate Mode + Render MVP Spec
 
 ## Scope
 
@@ -132,7 +132,7 @@ been fully baked — the editor is never guessing which frame you meant.
 
 | Concept | Term |
 |---|---|
-| Program name | BoneRig (unchanged) |
+| Program name | Coldbrine |
 | Per-frame stored data | Pose |
 | Frame with committed data (permanent) | Set frame |
 | Frame marked as a Solve start/end (transient — only during a Solve action) | Posed frame |

@@ -46,7 +46,7 @@ from ..viewport.canvas import RigCanvas
 class EditorWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("BoneRig")
+        self.setWindowTitle("Coldbrine")
         self.resize(1400, 900)
         self.project = Project(skeleton=Skeleton())
         self.selection = Selection()
@@ -815,7 +815,7 @@ class EditorWindow(QMainWindow):
 
     def _update_title(self) -> None:
         dirty = self._is_dirty()
-        title = f"{'• ' if dirty else ''}{self.project.name} — BoneRig"
+        title = f"{'• ' if dirty else ''}{self.project.name} — Coldbrine"
         if self.windowTitle() != title:
             self.setWindowTitle(title)
 
@@ -861,7 +861,7 @@ class EditorWindow(QMainWindow):
     def save_project_as(self) -> None:
         path = get_save_path(
             self, "Save Project As" if self.project.path else "Save Project", "project", PROJECT_FILTERS,
-            self._default_filename(self.project.name, "character", ".json"),
+            self._default_filename(self.project.name, "character", ".cold"),
             start_dir=self._project_dir(), project_dir=self._project_dir(),
         )
         if path:
@@ -869,14 +869,17 @@ class EditorWindow(QMainWindow):
 
     def _write_project(self, path: Path) -> None:
         try:
-            save_project(self.project, path)
+            missing = save_project(self.project, path)
         except OSError as exc:
             QMessageBox.warning(self, "Save failed", f"Couldn't save to {path}:\n{exc}")
             return
         self.project.path = path
         add_recent(str(path))
         self._mark_saved()
-        self.statusBar().showMessage(f"Saved {path}")
+        msg = f"Saved {path}"
+        if missing:
+            msg += f" — missing images not embedded: {', '.join(missing)}"
+        self.statusBar().showMessage(msg)
 
     def duplicate_selected(self) -> None:
         if not self.mode.allows_structure_changes:
@@ -1022,24 +1025,19 @@ class EditorWindow(QMainWindow):
             return
         selected = get_save_path(
             self, f"Save Rig “{rig.skeleton.name}”", "rig", RIG_FILTERS,
-            self._default_filename(rig.skeleton.name, "rig", ".json"),
+            self._default_filename(rig.skeleton.name, "rig", ".cold"),
             start_dir=self._project_dir(), project_dir=self._project_dir(),
         )
         if not selected:
             return
-        include = False
-        if rig.skeleton.images:
-            include = QMessageBox.question(
-                self, "Save Rig", "Bundle the rig's images alongside the rig file?"
-            ) == QMessageBox.Yes
         try:
-            missing = save_rig_file(rig, selected, include)
+            missing = save_rig_file(rig, selected)
         except OSError as exc:
             QMessageBox.warning(self, "Save failed", f"Couldn't save to {selected}:\n{exc}")
             return
         msg = f"Saved rig '{rig.skeleton.name}' to {selected.name}"
         if missing:
-            msg += f" — could not copy: {', '.join(missing)}"
+            msg += f" — missing images not embedded: {', '.join(missing)}"
         self.statusBar().showMessage(msg)
 
     def save_selection_as_rig_dialog(self) -> None:
@@ -1049,25 +1047,19 @@ class EditorWindow(QMainWindow):
             return
         selected = get_save_path(
             self, "Save Rig", "rig", RIG_FILTERS,
-            self._default_filename(self.project.skeleton.name, "rig", ".json"),
+            self._default_filename(self.project.skeleton.name, "rig", ".cold"),
             start_dir=self._project_dir(), project_dir=self._project_dir(),
         )
         if not selected:
             return
-        _, _, images = self.project.skeleton.extract(bone_ids)
-        include = False
-        if images:
-            include = QMessageBox.question(
-                self, "Save Rig", "Bundle the attached images alongside the rig file?"
-            ) == QMessageBox.Yes
         try:
-            missing = save_rig(self.project.skeleton, Path(selected), bone_ids, include)
+            missing = save_rig(self.project.skeleton, Path(selected), bone_ids)
         except OSError as exc:
             QMessageBox.warning(self, "Save failed", f"Couldn't save to {selected}:\n{exc}")
             return
         msg = f"Saved rig to {Path(selected).name}"
         if missing:
-            msg += f" — could not copy: {', '.join(missing)}"
+            msg += f" — missing images not embedded: {', '.join(missing)}"
         self.statusBar().showMessage(msg)
 
     def import_rig_dialog(self) -> None:
@@ -1138,13 +1130,13 @@ class EditorWindow(QMainWindow):
             return
         selected = get_save_path(
             self, f"Save Limb “{name.strip()}”", "limb", LIMB_FILTERS,
-            self._default_filename(name, "limb", ".json"),
+            self._default_filename(name, "limb", ".cold"),
             start_dir=self._project_dir(), project_dir=self._project_dir(),
         )
         if not selected:
             return
 
-        pivots, _bones, images = sk.extract(bone_ids, pivot_ids=[mount_pivot_id])
+        pivots, _bones, _images = sk.extract(bone_ids, pivot_ids=[mount_pivot_id])
         limb = Limb(
             name=name.strip(),
             mount_pivot_id=mount_pivot_id,
@@ -1157,20 +1149,15 @@ class EditorWindow(QMainWindow):
         )
         sk.limbs[limb.id] = limb
 
-        include = False
-        if images:
-            include = QMessageBox.question(
-                self, "Save Limb", "Bundle the attached images alongside the limb file?"
-            ) == QMessageBox.Yes
         try:
-            missing = save_limb(sk, Path(selected), limb, include)
+            missing = save_limb(sk, Path(selected), limb)
         except OSError as exc:
             del sk.limbs[limb.id]
             QMessageBox.warning(self, "Save failed", f"Couldn't save to {selected}:\n{exc}")
             return
         msg = f"Saved limb '{limb.name}' to {Path(selected).name}"
         if missing:
-            msg += f" — could not copy: {', '.join(missing)}"
+            msg += f" — missing images not embedded: {', '.join(missing)}"
         self.statusBar().showMessage(msg)
 
     def import_limb_dialog(self) -> None:

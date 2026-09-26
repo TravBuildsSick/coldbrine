@@ -3,7 +3,7 @@
 Replaces QFileDialog: a places sidebar (standard folders, the current
 project's folder, recently used folders), clickable breadcrumbs, list and
 thumbnail-grid views, and a preview pane that shows PNGs and summarises
-BoneRig JSON files (project / rig / limb) before you commit to opening one.
+Coldbrine JSON files (project / rig / limb) before you commit to opening one.
 
 Each call site passes a `kind` ("rig", "limb", "export", ...) and the last
 folder used for that kind is remembered, so saving a second rig starts where
@@ -11,7 +11,6 @@ the first one went rather than wherever the process happened to launch.
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from PySide6.QtCore import QDir, QIdentityProxyModel, QLocale, QModelIndex, QSettings, QSize, Qt
@@ -23,13 +22,14 @@ from PySide6.QtWidgets import (
 )
 
 from .. import theme as theme_mod
+from ..project.serializer import read_data
 
 FileFilter = tuple[str, tuple[str, ...]]
 
-PROJECT_FILTERS: list[FileFilter] = [("BoneRig Project", ("*.json",))]
-RIG_FILTERS: list[FileFilter] = [("BoneRig Rig", ("*.json",))]
-LIMB_FILTERS: list[FileFilter] = [("BoneRig Limb", ("*.json",))]
-RIG_OR_PROJECT_FILTERS: list[FileFilter] = [("BoneRig Rig or Project", ("*.json",))]
+PROJECT_FILTERS: list[FileFilter] = [("Coldbrine Project", ("*.cold",))]
+RIG_FILTERS: list[FileFilter] = [("Coldbrine Rig", ("*.cold",))]
+LIMB_FILTERS: list[FileFilter] = [("Coldbrine Limb", ("*.cold",))]
+RIG_OR_PROJECT_FILTERS: list[FileFilter] = [("Coldbrine Rig or Project", ("*.cold",))]
 PNG_FILTERS: list[FileFilter] = [("PNG Images", ("*.png",))]
 WEBP_FILTERS: list[FileFilter] = [("WebP Animation", ("*.webp",))]
 MP4_FILTERS: list[FileFilter] = [("MP4 Video", ("*.mp4",))]
@@ -37,7 +37,6 @@ MP4_FILTERS: list[FileFilter] = [("MP4 Video", ("*.mp4",))]
 _IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
 _THUMB = 88
 _PREVIEW = 220
-_MAX_JSON_PREVIEW_BYTES = 8 * 1024 * 1024
 _RECENT_DIRS_KEY = "file_browser/recent_dirs"
 _RECENT_DIRS_CAP = 6
 
@@ -73,29 +72,24 @@ def _thumbnail(path: str, size: int) -> QPixmap:
     return QPixmap.fromImage(reader.read())
 
 
-def _describe_json(path: Path) -> str:
+def _describe_file(path: Path) -> str:
     try:
-        if path.stat().st_size > _MAX_JSON_PREVIEW_BYTES:
-            return "Large JSON file"
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return "JSON file (unreadable)"
-    if not isinstance(data, dict):
-        return "JSON file"
+        data = read_data(path)
+    except ValueError:
+        return "Not a Coldbrine file (or damaged)"
     kind = data.get("type")
-    if kind == "bonerig-rig":
-        return (f"BoneRig rig\n{len(data.get('bones', []))} bones · "
-                f"{len(data.get('images', []))} images")
-    if kind == "bonerig-limb":
-        return (f"BoneRig limb “{data.get('name', '?')}”\n{len(data.get('bones', []))} bones · "
+    if kind == "coldbrine-rig":
+        sk = data.get("skeleton", data)
+        return (f"Coldbrine rig\n{len(sk.get('bones', []))} bones · "
+                f"{len(sk.get('images', []))} images")
+    if kind == "coldbrine-limb":
+        return (f"Coldbrine limb “{data.get('name', '?')}”\n{len(data.get('bones', []))} bones · "
                 f"{len(data.get('motions', []))} motions")
     if isinstance(data.get("rigs"), list):
         rigs = data["rigs"]
         bones = sum(len(r.get("skeleton", {}).get("bones", [])) for r in rigs if isinstance(r, dict))
-        return f"BoneRig project\n{len(rigs)} rig{'s' if len(rigs) != 1 else ''} · {bones} bones"
-    if "skeleton" in data or "bones" in data:
-        return "BoneRig project (older format)"
-    return "JSON file"
+        return f"Coldbrine project\n{len(rigs)} rig{'s' if len(rigs) != 1 else ''} · {bones} bones"
+    return "Coldbrine file"
 
 
 class _ThumbnailProxy(QIdentityProxyModel):
@@ -658,8 +652,8 @@ class FileBrowser(QDialog):
                 self.preview_image.setPixmap(pix)
                 size = QImageReader(str(path)).size()
                 details = f"{size.width()} × {size.height()} px\n{details}"
-        elif suffix == ".json":
-            details = f"{_describe_json(path)}\n\n{details}"
+        elif suffix == ".cold":
+            details = f"{_describe_file(path)}\n\n{details}"
         else:
             self.preview_image.setPixmap(self._fs.fileIcon(self._proxy.mapToSource(idx)).pixmap(64, 64))
         self.preview_info.setText(details)

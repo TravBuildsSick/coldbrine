@@ -8,8 +8,8 @@ from .project.settings import get_theme_id
 
 def main() -> None:
     app = QApplication.instance() or QApplication(sys.argv)
-    app.setApplicationName("BoneRig")
-    app.setOrganizationName("BoneRig")
+    app.setApplicationName("Coldbrine")
+    app.setOrganizationName("Coldbrine")
     app.setStyle("Fusion")
     apply_theme(get_theme_id())
 

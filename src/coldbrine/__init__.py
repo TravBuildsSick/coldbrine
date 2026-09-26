@@ -1,4 +1,4 @@
-"""BoneRig package.
+"""Coldbrine package.
 
 `main` is imported lazily so model-layer tests can run without Qt installed.
 """

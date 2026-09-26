@@ -14,14 +14,14 @@ class WelcomeWindow(QWidget):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("BoneRig")
+        self.setWindowTitle("Coldbrine")
         self.resize(560, 460)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(32, 32, 32, 32)
         layout.setSpacing(12)
 
-        self._title = QLabel("BoneRig")
+        self._title = QLabel("Coldbrine")
         layout.addWidget(self._title)
         self._sub = QLabel("2D skeletal rigging editor")
         layout.addWidget(self._sub)

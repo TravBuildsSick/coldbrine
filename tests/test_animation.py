@@ -1,8 +1,8 @@
 """Tests for pose capture/apply and Solve segment fill-in."""
-from bonerig.model import Skeleton, capture_pose, apply_pose, solve_segment, Animation
-from bonerig.model.animation import pose_differs
-from bonerig.project.project import Project
-from bonerig.project.serializer import load_project, save_project
+from coldbrine.model import Skeleton, capture_pose, apply_pose, solve_segment, Animation
+from coldbrine.model.animation import pose_differs
+from coldbrine.project.project import Project
+from coldbrine.project.serializer import load_project, save_project
 from pathlib import Path
 
 
@@ -80,7 +80,7 @@ def test_animation_serializer_roundtrip(tmp_path: Path):
     s.settle()
     anim.set_pose(5, capture_pose(s))
 
-    path = tmp_path / "anim.json"
+    path = tmp_path / "anim.cold"
     save_project(Project(skeleton=s, animation=anim), path)
     loaded = load_project(path)
     assert loaded.animation.frame_count == 12
@@ -147,7 +147,7 @@ def test_remove_range_shifts_later_frames_left_and_shrinks_count():
 
 
 def _arm_poses():
-    from bonerig.model import Skeleton
+    from coldbrine.model import Skeleton
     s = Skeleton()
     upper = s.create_bone((0, 0), (100, 0))
     lower = s.spawn_child_bone(upper.end_pivot_id, end_xy=(200, 0))
