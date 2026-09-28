@@ -727,7 +727,7 @@ class RigCanvas(QGraphicsView):
                 return
             self._begin_drag_undo()
             pivot = self.skeleton.pivots[self.drag_pivot_id]
-            self.skeleton.drag_pivot(self.drag_pivot_id, pivot.x + dx, pivot.y + dy)
+            self.skeleton.drag_pivot(self.drag_pivot_id, pivot.x + dx, pivot.y + dy, self.editor.drag_mode)
             self._last_scene = pos
             self.rebuild()
 

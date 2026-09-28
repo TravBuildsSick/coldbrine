@@ -609,7 +609,12 @@ class FileBrowser(QDialog):
         return Path(self._fs.filePath(self._proxy.mapToSource(index)))
 
     def _selected_files(self) -> list[Path]:
-        rows = self.tree.selectionModel().selectedRows(0)
+        # Not selectedRows(): that only counts rows with every column
+        # selected, and the thumbnail grid (which shares this selection
+        # model) only ever selects the name column — so a multi-select made
+        # in grid view came back empty.
+        rows = sorted({i.siblingAtColumn(0) for i in self.tree.selectionModel().selectedIndexes()},
+                      key=lambda i: i.row())
         return [p for p in (self._path_at(i) for i in rows) if p.is_file()]
 
     def _selection_changed(self, *_args) -> None:

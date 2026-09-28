@@ -8,8 +8,12 @@ from .bone import Bone
 from .bone_group import BoneGroup
 from .image_layer import ImageLayer
 from .limb import Limb
-from .pivot import Pivot, new_id
+from .pivot import DEFAULT_ELASTICITY, Pivot, new_id
 from .transform2d import Similarity, fit_similarity
+
+
+# Pivot drag behaviors, in hotkey cycle order: (id, label). See Skeleton.drag_pivot.
+DRAG_MODES = (("limb", "Limb"), ("ragdoll", "Ragdoll"), ("stiff", "Stiff"), ("chain", "Chain"))
 
 
 @dataclass
@@ -184,6 +188,8 @@ class Skeleton:
 
     def _local_move(self, pivot_ids, dx: float, dy: float) -> None:
         seeds = [pid for pid in dict.fromkeys(pivot_ids) if pid in self.pivots]
+        if len(seeds) == 1 and self._follow_root(seeds[0], dx, dy):
+            return
         # A locked group is one rigid piece: touching any of it moves all of it.
         for pid in list(seeds):
             for bone in self.bones_for_pivot(pid):
@@ -206,6 +212,95 @@ class Skeleton:
             self.solve(set(), iterations=12, fixed=self._drag_fixed)
         self._apply_pins()
 
+    def _follow_root(self, pivot_id: str, dx: float, dy: float) -> bool:
+        """Dragging a chain's root pulls the chain along behind it like a rope:
+        each joint trails toward where it was, one bone length from the joint
+        ahead of it, so pulling drags the body after it and pushing folds it
+        back. Moving everything below the root by the same offset instead used
+        to slide the whole rig as one frozen piece. False when this isn't a
+        free root (anything above it, or a locked group on it), so the normal
+        drag applies."""
+        if any(b.end_pivot_id == pivot_id for b in self.bones.values()):
+            return False
+        below = [b for b in self.bones.values() if b.start_pivot_id == pivot_id]
+        if not below or any((g := self.group_for_bone(b.id)) and g.locked for b in below):
+            return False
+        root = self.pivots[pivot_id]
+        root.set_position(root.x + dx, root.y + dy)
+        self._finish_trail(pivot_id, self._trail([pivot_id], downstream_only=True))
+        return True
+
+    def fit_lengths(self) -> None:
+        """Pull any bone whose ends sit outside its elastic give back to its
+        length, keeping its angle and carrying everything below it along.
+        Bones already within their give are left exactly as they are."""
+        roots = [b.start_pivot_id for b in self.bones.values()
+                 if not any(o.end_pivot_id == b.start_pivot_id for o in self.bones.values())]
+        seen, queue = set(roots), list(dict.fromkeys(roots))
+        while queue:
+            lead = self.pivots[queue.pop(0)]
+            for bone in self.bones.values():
+                if bone.start_pivot_id != lead.id or bone.end_pivot_id in seen:
+                    continue
+                end = self.pivots[bone.end_pivot_id]
+                vx, vy = end.x - lead.x, end.y - lead.y
+                dist = hypot(vx, vy)
+                if dist > 1e-9 and abs(dist / bone.length - 1.0) > self.bone_give(bone) + 1e-6:
+                    k = bone.length / dist
+                    dx, dy = lead.x + vx * k - end.x, lead.y + vy * k - end.y
+                    self._translate_pivots({end.id} | self.downstream_pivots(end.id), dx, dy)
+                seen.add(end.id)
+                queue.append(end.id)
+        self.sync_pins()
+
+    def _trail(self, leaders: list[str], downstream_only: bool) -> set[str]:
+        """Rope-follow outward from `leaders` (already moved): each joint
+        reached is set one bone length from the joint that reached it, on
+        the side where it already was. Returns every pivot placed."""
+        moved, queue = set(leaders), list(leaders)
+        while queue:
+            lead = self.pivots[queue.pop(0)]
+            for bone in self.bones.values():
+                if bone.start_pivot_id == lead.id:
+                    other_id = bone.end_pivot_id
+                elif bone.end_pivot_id == lead.id and not downstream_only:
+                    other_id = bone.start_pivot_id
+                else:
+                    continue
+                if other_id in moved:
+                    continue
+                other = self.pivots[other_id]
+                vx, vy = other.x - lead.x, other.y - lead.y
+                dist = hypot(vx, vy)
+                if dist < 1e-9:
+                    sign = 1.0 if other_id == bone.end_pivot_id else -1.0
+                    vx, vy, dist = sign * cos(radians(bone.rotation)), sign * sin(radians(bone.rotation)), 1.0
+                other.set_position(lead.x + vx / dist * bone.length, lead.y + vy / dist * bone.length)
+                moved.add(other_id)
+                queue.append(other_id)
+        return moved
+
+    def _finish_trail(self, grabbed: str, moved: set[str]) -> None:
+        self._drag_fixed = set(self.pivots) - moved
+        if self.collide(skip=self._drag_fixed | {grabbed}):
+            self.solve({grabbed}, iterations=12, fixed=self._drag_fixed)
+        self._apply_pins()
+
+    def _chain_drag(self, pivot_id: str, x: float, y: float) -> None:
+        parent = next((b for b in self.bones.values() if b.end_pivot_id == pivot_id), None)
+        p = self.pivots[pivot_id]
+        if parent is None:
+            p.set_position(x, y)  # a root: nothing is nearer the root, so it just leads
+        else:
+            # Swing about the fixed parent joint at the bone's length.
+            j = self.pivots[parent.start_pivot_id]
+            vx, vy = x - j.x, y - j.y
+            dist = hypot(vx, vy)
+            if dist < 1e-9:
+                return
+            p.set_position(j.x + vx / dist * parent.length, j.y + vy / dist * parent.length)
+        self._finish_trail(pivot_id, self._trail([pivot_id], downstream_only=True))
+
     def _limit_reach(self, path: list[str], carried: set[str]) -> None:
         """Walk a bent chain from its fixed base out to the grabbed point and
         pull in any joint that ended up beyond its bone's longest stretch —
@@ -219,7 +314,10 @@ class Skeleton:
             pj, pk = self.pivots[j], self.pivots[k]
             dx, dy = pk.x - pj.x, pk.y - pj.y
             dist = hypot(dx, dy)
-            reach = bone.length * (1.0 + self.bone_give(bone))
+            # A drag past arm's length straightens the limb at its real
+            # length. Only give deliberately raised above the default lets a
+            # pull stretch a bone; the default is just the solver's softness.
+            reach = bone.length * (1.0 + max(0.0, self.bone_give(bone) - DEFAULT_ELASTICITY))
             if dist <= reach or dist < 1e-9:
                 continue
             scale = reach / dist
@@ -756,11 +854,34 @@ class Skeleton:
             return
         self._local_move(self._pivots_of(ids), dx, dy)
 
-    def drag_pivot(self, pivot_id: str, x: float, y: float) -> None:
+    def drag_pivot(self, pivot_id: str, x: float, y: float, mode: str = "limb") -> None:
+        """Move a pivot toward (x, y). `mode` (see DRAG_MODES) picks what the
+        rest of the rig does: "limb" bends the chain above and carries what
+        hangs below; "ragdoll" makes every other joint trail loosely behind;
+        "stiff" moves the whole rig as one rigid piece; "chain" moves only
+        this pivot and what's beyond it (away from the root), swinging it
+        about its parent joint — nothing nearer the root moves."""
         if pivot_id not in self.pivots:
             return
         p = self.pivots[pivot_id]
-        self._local_move([pivot_id], x - p.x, y - p.y)
+        dx, dy = x - p.x, y - p.y
+        if mode == "stiff":
+            self._translate_pivots(self.pivots, dx, dy)
+            # Resolve colliders now, not at settle(): every pivot is about to
+            # be marked fixed below, which would otherwise make settle()'s
+            # own collide() a no-op (fixed pivots are always skipped) and
+            # leave the rig clipped inside a floor/wall for good.
+            if self.collide(skip={pivot_id}):
+                self.solve({pivot_id}, iterations=12)
+            self._drag_fixed = set(self.pivots)
+            self._apply_pins()
+        elif mode == "ragdoll":
+            p.set_position(x, y)
+            self._finish_trail(pivot_id, self._trail([pivot_id], downstream_only=False))
+        elif mode == "chain":
+            self._chain_drag(pivot_id, x, y)
+        else:
+            self._local_move([pivot_id], dx, dy)
 
     def settle(self) -> None:
         """Run the solver to rest — call once when a drag ends for the elastic

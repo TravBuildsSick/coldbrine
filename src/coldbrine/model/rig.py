@@ -151,4 +151,7 @@ def resolve_frame(rigs: Iterable[Rig], frame: int) -> None:
         pose = rig.animation.display_pose(frame, rig.skeleton)
         if pose:
             apply_pose(rig.skeleton, pose)
+            # A key stored before a bone's length was changed in Edit would
+            # otherwise show that bone squashed or pulled apart.
+            rig.skeleton.fit_lengths()
     apply_attachments(rigs, frame)

@@ -7,13 +7,18 @@ def new_id() -> str:
     return uuid4().hex
 
 
+# Default joint give. A drag only stretches bones by give set above this
+# (see Skeleton._limit_reach); the default is just the solver's softness.
+DEFAULT_ELASTICITY = 0.15
+
+
 @dataclass
 class Pivot:
     x: float = 0.0
     y: float = 0.0
     id: str = field(default_factory=new_id)
     pinned_to: str | None = None
-    elasticity: float = 0.15
+    elasticity: float = DEFAULT_ELASTICITY
     on_bone: str | None = None
     on_bone_t: float = 0.0
 
