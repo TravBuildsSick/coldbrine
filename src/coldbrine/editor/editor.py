@@ -17,7 +17,7 @@ from .file_browser import (LIMB_FILTERS, RIG_OR_PROJECT_FILTERS, MP4_FILTERS, PN
 from .hover_card import HoverCard
 from .mode_toggle import ModeToggle
 from .selection import Selection
-from .timeline import TimelineWidget
+from .timeline import TimelineWidget, format_span, format_time, seconds_to_frame
 from .tool_palette import ToolPalette
 from .tools import Tool
 from ..model import (
@@ -1334,18 +1334,22 @@ class EditorWindow(QMainWindow):
         if not set_frames:
             self.statusBar().showMessage("No Set frames to capture a Motion from")
             return
-        start, ok = QInputDialog.getInt(
-            self, "Capture Motion", "Start frame:",
-            value=set_frames[0], minValue=0, maxValue=anim.frame_count - 1,
+        fps, last = anim.fps, anim.frame_count - 1
+        start_s, ok = QInputDialog.getDouble(
+            self, "Capture Motion", "Start (seconds):",
+            value=set_frames[0] / fps, minValue=0.0, maxValue=last / fps, decimals=2, step=1 / fps,
         )
         if not ok:
             return
-        end, ok = QInputDialog.getInt(
-            self, "Capture Motion", "End frame:",
-            value=set_frames[-1], minValue=start, maxValue=anim.frame_count - 1,
+        start = min(seconds_to_frame(start_s, fps), last)
+        end_s, ok = QInputDialog.getDouble(
+            self, "Capture Motion", "End (seconds):",
+            value=max(set_frames[-1], start) / fps, minValue=start / fps, maxValue=last / fps,
+            decimals=2, step=1 / fps,
         )
         if not ok:
             return
+        end = max(start, min(seconds_to_frame(end_s, fps), last))
         name, ok = QInputDialog.getText(self, "Capture Motion", "Motion name:", text="Motion")
         if not ok or not name.strip():
             return
@@ -1356,7 +1360,7 @@ class EditorWindow(QMainWindow):
         self._apply_anim_frame(self._anim_frame)
         self.canvas.rebuild()
         self._sync_selection_ui()
-        self.statusBar().showMessage(f"Captured motion '{motion.name}' ({motion.frame_count} frames)")
+        self.statusBar().showMessage(f"Captured motion '{motion.name}' ({self._t(motion.frame_count)})")
 
     def _insert_motion_dialog(self) -> None:
         if self.mode.name != "Animate":
@@ -1376,7 +1380,7 @@ class EditorWindow(QMainWindow):
         self._apply_anim_frame(self._anim_frame)
         self._refresh_timeline()
         self.canvas.rebuild()
-        self.statusBar().showMessage(f"Inserted '{motion.name}' at frame {start_frame}")
+        self.statusBar().showMessage(f"Inserted '{motion.name}' at {self._t(start_frame)}")
 
     def import_image(self) -> None:
         paths = get_open_paths(self, "Import PNG", "image", PNG_FILTERS, accept_label="Import",
@@ -2411,6 +2415,9 @@ class EditorWindow(QMainWindow):
         self._apply_anim_frame(0)
         self._refresh_timeline()
 
+    def _t(self, frame: int) -> str:
+        return format_time(frame, self.project.animation.fps)
+
     def _refresh_timeline(self) -> None:
         anim = self.project.animation
         pending: set[int] = set()
@@ -2632,7 +2639,7 @@ class EditorWindow(QMainWindow):
             if is_set(frame):
                 self._mark_solve_start(frame)
             else:
-                self.statusBar().showMessage(f"Frame {frame} must be set before it can start a Solve.")
+                self.statusBar().showMessage(f"{self._t(frame)} must be set before it can start a Solve.")
             return
         start = self._solve_pending_start
         if frame == start:
@@ -2641,7 +2648,7 @@ class EditorWindow(QMainWindow):
         if is_set(frame):
             self._mark_solve_end(frame)
         else:
-            self.statusBar().showMessage(f"Frame {frame} must be set before it can end a Solve.")
+            self.statusBar().showMessage(f"{self._t(frame)} must be set before it can end a Solve.")
 
     def _on_timeline_right_click(self, frame: int, global_pos) -> None:
         if self.mode.name != "Animate":
@@ -2650,7 +2657,7 @@ class EditorWindow(QMainWindow):
         menu = QMenu(self)
         if self._solve_pending_start is None:
             if is_set(frame):
-                act = menu.addAction(f"Mark frame {frame} as Solve start (posed)")
+                act = menu.addAction(f"Mark {self._t(frame)} as Solve start (posed)")
                 act.triggered.connect(lambda: self._mark_solve_start(frame))
             else:
                 act = menu.addAction("Frame must be set before it can start a Solve")
@@ -2658,10 +2665,10 @@ class EditorWindow(QMainWindow):
         else:
             start = self._solve_pending_start
             if frame == start:
-                act = menu.addAction(f"Cancel Solve start (frame {start})")
+                act = menu.addAction(f"Cancel Solve start ({self._t(start)})")
                 act.triggered.connect(self._cancel_posing)
             elif is_set(frame):
-                act = menu.addAction(f"Solve to frame {frame} (end)")
+                act = menu.addAction(f"Solve to {self._t(frame)} (end, {self._t(abs(frame - start))})")
                 act.triggered.connect(lambda: self._mark_solve_end(frame))
             else:
                 act = menu.addAction("Frame must be set before it can end a Solve")
@@ -2680,10 +2687,10 @@ class EditorWindow(QMainWindow):
         self._ease_mode = "global"
         self._set_posing_locked(
             True,
-            f"Posed: frame {frame} (Solve start) — right-click another Set frame to end, or Cancel Solve.",
+            f"Posed: {self._t(frame)} (Solve start) — right-click another Set frame to end, or Cancel Solve.",
         )
         self._refresh_timeline()
-        self.statusBar().showMessage(f"Solve start: frame {frame} is posed (pending).")
+        self.statusBar().showMessage(f"Solve start: {self._t(frame)} is posed (pending).")
 
 
     def _mark_solve_end(self, frame: int) -> None:
@@ -2724,7 +2731,7 @@ class EditorWindow(QMainWindow):
         self._anim_frame = b
         self._apply_anim_frame(b)
         self._refresh_timeline()
-        self.statusBar().showMessage(f"Solved frames {a} → {b} ({b - a + 1} frames)")
+        self.statusBar().showMessage(f"Solved {self._t(a)} → {self._t(b)} ({self._t(b - a)})")
 
     def _cancel_posing(self) -> None:
         if self._solve_pending_start is None:

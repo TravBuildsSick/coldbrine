@@ -1,20 +1,33 @@
-"""Timeline widget for Animate mode.
+"""Timeline widget for Animate mode, laid out like a video/motion editor
+(SVGator-style): a seconds ruler across the top with a draggable playhead,
+and one track row per visible rig showing its keyframes as diamonds, joined
+by a bar wherever the frames between them are in-betweened.
 
 Solve is triggered by right-clicking two set frames on the bar (see
 TimelineBar.frame_right_clicked / EditorWindow._on_timeline_right_click) —
 not by a dedicated button. While a Solve start/end pair is pending, the rest
 of the UI is locked (see TimelineWidget.set_locked); the bar itself stays
 interactive so the user can still scrub and right-click to finish or cancel.
+
+Everything user-facing here is time (m:ss.cc), but the model stays keyed by
+whole frames: the conversion happens only at this UI boundary (see
+seconds_to_frame / format_time), so any time the user enters or scrubs to
+snaps to a real frame.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QRectF, Qt, QVariantAnimation, Signal
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
+import re
+from dataclasses import dataclass, field
+
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF, QValidator
 from .. import theme as theme_mod
+from ..project.settings import get_timeline_advanced, set_timeline_advanced
 from ..theme import (
-    ABYSS, ACID, HAIRLINE, ION, PLASMA, TEXT, TEXT_MUTED,
+    ABYSS, ACID, HAIRLINE, ION, PANEL, PLASMA, RAISED, SMOKE, TEXT, TEXT_MUTED,
 )
 from PySide6.QtWidgets import (
+    QDoubleSpinBox,
     QHBoxLayout,
     QLabel,
     QMessageBox,
@@ -25,79 +38,133 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-MIN_PX_PER_FRAME = 6.0
+MIN_PX_PER_FRAME = 2.0
 MAX_PX_PER_FRAME = 160.0
-DEFAULT_PX_PER_FRAME = 24.0
-CELL_GAP = 2  # px between frame squares, so they read as discrete tiles
-LIFT_PX = 7.0  # how far the current frame rises off the bar at full lift
-LIFT_SCALE = 0.12  # how much bigger the current frame gets at full lift
-LIFT_MS = 240  # pop-up animation duration
-# Reserved space above/below the normal cell row so the lifted current
-# frame (which rises LIFT_PX, briefly overshoots past that via the OutBack
-# easing, and casts a shadow below) never gets clipped by the widget's own
-# bounds — QWidget clips painting to its own rect by default.
-TOP_MARGIN = 13.0
-BOTTOM_MARGIN = 8.0
+DEFAULT_PX_PER_FRAME = 16.0
+RULER_H = 26.0
+TRACK_H = 22.0
+HEADER_W = 128
+# Candidate spacings between labelled ruler ticks, in seconds; the ruler
+# uses the finest one that lands on whole frames at the current fps and
+# leaves room for its label at the current zoom.
+RULER_STEPS = (0.05, 0.1, 0.2, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0)
+RULER_MIN_PX = 64.0
+MINOR_TICK_MIN_PX = 4.0  # below this, per-frame ticks would smear together
+FRAME_PANEL_MIN_PX = 5.0  # likewise for the faint per-frame panels in tracks
+
+
+def seconds_to_frame(seconds: float, fps: float) -> int:
+    return round(seconds * max(1.0, fps))
+
+
+def frame_to_seconds(frame: int, fps: float) -> float:
+    return frame / max(1.0, fps)
+
+
+def _clock(seconds: float) -> str:
+    cs = round(seconds * 100)
+    minutes, cs = divmod(cs, 6000)
+    return f"{minutes}:{cs // 100:02d}.{cs % 100:02d}"
+
+
+def format_time(frame: int, fps: float) -> str:
+    """The one display format for timeline times: m:ss.cc, e.g. "0:01.50".
+    Hundredths keep every frame distinct up to 100 fps (fps_spin tops out at 60)."""
+    return _clock(frame_to_seconds(frame, fps))
+
+
+def format_span(lo: int, hi: int, fps: float) -> str:
+    return format_time(lo, fps) if lo == hi else f"{format_time(lo, fps)}–{format_time(hi, fps)}"
+
+
+_TIME_RE = re.compile(r"\s*(?:(\d+):)?(\d*)(?:\.(\d{0,2}))?\s*s?\s*")
+
+
+def parse_time(text: str) -> float | None:
+    """Seconds from "m:ss.cc" or plain seconds ("1.5", "1.5s")."""
+    m = _TIME_RE.fullmatch(text)
+    if not m or not (m.group(1) or m.group(2) or m.group(3)):
+        return None
+    minutes = int(m.group(1) or 0)
+    whole = int(m.group(2) or 0)
+    frac = int((m.group(3) or "0").ljust(2, "0"))
+    return minutes * 60 + whole + frac / 100
+
+
+class TimeSpin(QDoubleSpinBox):
+    """A seconds spinbox that reads and writes m:ss.cc, like the rest of the timeline."""
+
+    def __init__(self, prefix: str = "") -> None:
+        super().__init__()
+        self.setDecimals(2)
+        self.setPrefix(prefix)
+        self.setKeyboardTracking(False)
+        self.setMaximum(24 * 3600)
+
+    def textFromValue(self, value: float) -> str:
+        return _clock(value)
+
+    def valueFromText(self, text: str) -> float:
+        value = parse_time(text.removeprefix(self.prefix()))
+        return self.value() if value is None else value
+
+    def validate(self, text: str, pos: int):
+        body = text.removeprefix(self.prefix())
+        if not _TIME_RE.fullmatch(body):
+            return QValidator.State.Invalid, text, pos
+        value = parse_time(body)
+        ok = value is not None and self.minimum() <= value <= self.maximum()
+        return (QValidator.State.Acceptable if ok else QValidator.State.Intermediate), text, pos
+
+
+@dataclass
+class Track:
+    """One timeline row: a rig's name and the frames it has keys on."""
+    name: str
+    keys: set[int] = field(default_factory=set)
+    active: bool = False
 
 
 class TimelineBar(QWidget):
-    """Clickable frame strip: posed frames are marked, current frame highlighted.
+    """Ruler + tracks, video-editor style.
 
-    Left-click scrubs. Right-click opens the Solve start/end menu (built by
-    the owning TimelineWidget/EditorWindow) — always enabled, even while the
-    rest of the timeline controls are locked for a pending Solve.
+    Click or drag anywhere (ruler or tracks) to scrub: the playhead follows
+    the pointer frame by frame while the button is held, like a video seek
+    bar. Left/Right step one frame, Home/End jump to the ends, Ctrl+wheel
+    zooms. Shift-click selects a range (Delete clears/removes it).
+    Right-click opens the Solve start/end menu (built by EditorWindow) —
+    always enabled, even while the rest of the timeline is locked for a
+    pending Solve.
 
-    Each frame is a fixed pixel width (`_px_per_frame`, see set_zoom) rather
-    than "whatever fits the current widget width" — that's what lets the
-    bar grow wider than its visible area and sit inside a horizontal
-    QScrollArea (see TimelineWidget) instead of squeezing every frame into
-    view no matter how many there are.
-
-    Frames render as small rounded squares with a gap between them, not a
-    flush solid strip. Whichever one is current additionally animates a
-    "lift" — it rises, grows slightly, and gets a drop shadow + glowing
-    border, drawn on top of its neighbors — whenever the current frame
-    changes, via `_lift_anim` (a QVariantAnimation with an OutBack easing
-    curve, which is what gives it the little pop/overshoot on the way up
-    rather than a flat linear rise).
+    Each frame is a fixed pixel width (`_px_per_frame`, see set_zoom), so the
+    bar can grow wider than its visible area and sit inside a horizontal
+    QScrollArea (see TimelineWidget). Frames stay visible as faint panels in
+    every track and as minor ticks on the ruler.
     """
 
     frame_clicked = Signal(int)
     frame_right_clicked = Signal(int, QPoint)
     range_selected = Signal(int, int)
     delete_range_requested = Signal(int, int)
+    zoom_requested = Signal(float)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self.setMinimumHeight(44)
-        self.setMaximumHeight(60)
         self.setFocusPolicy(Qt.StrongFocus)
         self._frame_count = 24
         self._current = 0
-        self._set_frames: set[int] = set()
-        self._pending: set[int] = set()  # transient Solve start/end (Posed)
+        self._tracks: list[Track] = [Track("Scene")]
+        self._pending: set[int] = set()  # transient Solve start (Posed)
         self._px_per_frame = DEFAULT_PX_PER_FRAME
+        self._fps = 12.0
+        self._blend = True
         # Range selection: plain click sets the anchor; shift-click sorts
         # (anchor, clicked) into an inclusive (lo, hi) selection, used by
         # Delete/Backspace to request a multi-frame delete.
         self._range_anchor: int | None = None
         self._selected_range: tuple[int, int] | None = None
-        self._apply_width()
-
-        # The current-frame "pop up off the page" animation. Runs from 0
-        # (flat, level with every other frame) to 1 (fully lifted) whenever
-        # the current frame changes — see set_state.
-        self._lift = 0.0
-        self._lift_anim = QVariantAnimation(self)
-        self._lift_anim.setDuration(LIFT_MS)
-        self._lift_anim.setEasingCurve(QEasingCurve.OutBack)
-        self._lift_anim.setStartValue(0.0)
-        self._lift_anim.setEndValue(1.0)
-        self._lift_anim.valueChanged.connect(self._on_lift_value)
-
-    def _on_lift_value(self, value) -> None:
-        self._lift = float(value)
-        self.update()
+        self._scrubbing = False
+        self._apply_size()
 
     def selected_range(self) -> tuple[int, int] | None:
         return self._selected_range
@@ -107,12 +174,15 @@ class TimelineBar(QWidget):
         self._selected_range = None
         self.update()
 
-    def _apply_width(self) -> None:
-        self.setFixedWidth(max(1, int(self._frame_count * self._px_per_frame)))
+    def content_height(self) -> int:
+        return int(RULER_H + TRACK_H * len(self._tracks))
+
+    def _apply_size(self) -> None:
+        self.setFixedSize(max(1, int(self._frame_count * self._px_per_frame)), self.content_height())
 
     def set_zoom(self, px_per_frame: float) -> None:
         self._px_per_frame = max(MIN_PX_PER_FRAME, min(MAX_PX_PER_FRAME, px_per_frame))
-        self._apply_width()
+        self._apply_size()
         self.update()
 
     def zoom(self) -> float:
@@ -127,124 +197,154 @@ class TimelineBar(QWidget):
         self,
         frame_count: int,
         current: int,
-        set_frames: set[int],
+        tracks: list[Track],
         pending: set[int] | None = None,
+        fps: float = 12.0,
+        blend: bool = True,
     ) -> None:
-        prev_current = self._current
+        self._fps = fps
+        self._blend = blend
         self._frame_count = max(1, frame_count)
         self._current = max(0, min(current, self._frame_count - 1))
-        self._set_frames = set(set_frames)
+        self._tracks = list(tracks) or [Track("Scene")]
         self._pending = set(pending or ())
-        self._apply_width()
-        if self._current != prev_current:
-            self._lift_anim.stop()
-            self._lift = 0.0
-            self._lift_anim.start()
+        self._apply_size()
         self.update()
 
     def _frame_at(self, x: float) -> int:
-        cell = self._px_per_frame
-        frame = int(x / cell)
-        return max(0, min(frame, self._frame_count - 1))
+        return max(0, min(int(x / self._px_per_frame), self._frame_count - 1))
 
-    def _cell_color(self, i: int) -> QColor:
-        if i in self._pending:
-            return QColor(ION)  # transient "Posed" — Solve start/end pending
-        if i in self._set_frames:
-            return QColor(ACID)
-        return QColor(HAIRLINE)
+    def _center_x(self, frame: int) -> float:
+        return (frame + 0.5) * self._px_per_frame
 
-    def _cell_rect(self, i: int, h: int) -> QRectF:
-        cell = self._px_per_frame
-        x = i * cell
-        top = TOP_MARGIN
-        bottom = h - BOTTOM_MARGIN
-        return QRectF(x + CELL_GAP / 2, top, cell - CELL_GAP, max(4.0, bottom - top))
+    def _label_interval(self) -> int:
+        """Frames between labelled ruler ticks."""
+        fps = max(1.0, self._fps)
+        min_frames = RULER_MIN_PX / self._px_per_frame
+        if min_frames <= 1:
+            return 1
+        for step in RULER_STEPS:
+            frames = step * fps
+            if abs(frames - round(frames)) < 1e-6 and frames >= min_frames:
+                return round(frames)
+        return max(1, -int(-min_frames // 1))  # fractional fps: every Nth frame
+
+    def _ruler_label(self, frame: int) -> str:
+        # SVGator-style: "1s", "1.5s" — the exact m:ss.cc is on the playhead.
+        return f"{round(frame_to_seconds(frame, self._fps), 2):g}s"
+
+    # -- painting ------------------------------------------------------------
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
         p.fillRect(0, 0, w, h, ABYSS)
-        n = self._frame_count
-        cell = self._px_per_frame
-        radius = min(6.0, cell / 4)
-
-        for i in range(n):
-            if i == self._current:
-                continue  # drawn last, on top, with the lift effect
-            rect = self._cell_rect(i, h)
-            path = QPainterPath()
-            path.addRoundedRect(rect, radius, radius)
-            p.fillPath(path, self._cell_color(i))
-            if i in self._pending:
-                # Non-color cue for "Posed / pending Solve" so the ION-vs-ACID
-                # distinction doesn't rest on hue alone — flagged during the
-                # theme-system review as an accessibility gap.
-                pen = QPen(TEXT)
-                pen.setWidthF(1.5)
-                pen.setStyle(Qt.PenStyle.DashLine)
-                p.setPen(pen)
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                p.drawPath(path)
-            if cell >= 10:
-                p.setPen(QPen(TEXT_MUTED))
-                p.drawText(rect, Qt.AlignCenter, str(i))
-
+        visible = event.rect()
+        lo = max(0, self._frame_at(visible.left()) - 1)
+        hi = min(self._frame_count - 1, self._frame_at(visible.right()) + 1)
+        self._paint_tracks(p, w, lo, hi)
         if self._selected_range is not None:
-            lo, hi = self._selected_range
-            x0 = int(lo * cell)
-            x1 = int((hi + 1) * cell)
+            a, b = self._selected_range
             overlay = QColor(PLASMA)
-            overlay.setAlpha(70)
-            p.fillRect(x0, 0, x1 - x0, h, overlay)
-
-        self._paint_current_frame(p, h, radius)
+            overlay.setAlpha(60)
+            p.fillRect(QRectF(self.frame_x(a), RULER_H, (b - a + 1) * self._px_per_frame, h - RULER_H), overlay)
+        self._paint_ruler(p, w, lo, hi)
+        self._paint_playhead(p, h)
         p.end()
 
-    def _paint_current_frame(self, p: QPainter, h: int, radius: float) -> None:
-        """Draw the current frame lifted off the page: risen, slightly
-        larger, with a soft drop shadow and a glowing border — on top of
-        every other cell. `self._lift` (0..1, can briefly overshoot past 1
-        thanks to the OutBack easing) drives all of it."""
-        rect = self._cell_rect(self._current, h)
-        lift = self._lift
-        cx, cy = rect.center().x(), rect.center().y()
+    def _paint_tracks(self, p: QPainter, w: int, lo: int, hi: int) -> None:
+        cell = self._px_per_frame
+        for row, track in enumerate(self._tracks):
+            top = RULER_H + row * TRACK_H
+            # One solid strip per track, with a thin line marking each frame.
+            strip = QPainterPath()
+            strip.addRoundedRect(QRectF(0.5, top + 2, w - 1, TRACK_H - 5), 4, 4)
+            p.fillPath(strip, PANEL if track.active else HAIRLINE)
+            if cell >= FRAME_PANEL_MIN_PX:
+                divider = QColor(ABYSS)
+                divider.setAlpha(110)
+                p.setPen(QPen(divider))
+                for f in range(max(lo, 1), hi + 1):
+                    p.drawLine(QPointF(f * cell, top + 4), QPointF(f * cell, top + TRACK_H - 5))
+            mid = top + TRACK_H / 2 - 0.5
+            keys = sorted(track.keys)
+            # The bar between two keys: solid when the frames between them
+            # are in-betweened (Blend gaps on), faint when they just hold.
+            bar = QColor(ACID)
+            bar.setAlpha(150 if self._blend else 60)
+            pen = QPen(bar)
+            pen.setWidthF(3.0 if self._blend else 1.5)
+            p.setPen(pen)
+            for a, b in zip(keys, keys[1:]):
+                if b >= lo and a <= hi:
+                    p.drawLine(QPointF(self._center_x(a), mid), QPointF(self._center_x(b), mid))
+            size = max(3.0, min(6.0, cell * 0.45))
+            for f in keys:
+                if lo <= f <= hi:
+                    self._diamond(p, self._center_x(f), mid, size, ION if f in self._pending else ACID,
+                                  dashed=f in self._pending)
 
-        # Soft shadow: a few decreasing-alpha rounded rects offset down —
-        # QPainter has no native blur, this fakes one cheaply.
-        if lift > 0.01:
-            shadow_offset = 3.0 * lift
-            for k, alpha in ((3, 30), (2, 45), (1, 60)):
-                shadow_rect = QRectF(rect)
-                shadow_rect.translate(0, shadow_offset + k)
-                shadow = QColor(0, 0, 0, alpha)
-                path = QPainterPath()
-                path.addRoundedRect(shadow_rect, radius, radius)
-                p.fillPath(path, shadow)
-
-        p.save()
-        # Rise and grow around the cell's own center, then draw it on top.
-        p.translate(cx, cy - LIFT_PX * lift)
-        scale = 1.0 + LIFT_SCALE * lift
-        p.scale(scale, scale)
-        p.translate(-cx, -cy)
-
+    def _diamond(self, p: QPainter, x: float, y: float, r: float, color: QColor, dashed: bool = False) -> None:
+        poly = QPolygonF([QPointF(x, y - r), QPointF(x + r, y), QPointF(x, y + r), QPointF(x - r, y)])
         path = QPainterPath()
-        path.addRoundedRect(rect, radius, radius)
-        p.fillPath(path, self._cell_color(self._current))
-        glow = QPen(QColor(PLASMA))
-        glow.setWidthF(1.5 + 1.5 * lift)
-        p.setPen(glow)
+        path.addPolygon(poly)
+        path.closeSubpath()
+        p.fillPath(path, QColor(color))
+        pen = QPen(TEXT if dashed else ABYSS)
+        pen.setWidthF(1.2)
+        if dashed:
+            # Non-color cue for "Posed / pending Solve", so ION-vs-ACID isn't
+            # carried by hue alone.
+            pen.setStyle(Qt.PenStyle.DashLine)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPath(path)
-        if self._px_per_frame >= 10:
-            p.setPen(QPen(ABYSS))
-            p.drawText(rect, Qt.AlignCenter, str(self._current))
-        p.restore()
+
+    def _paint_ruler(self, p: QPainter, w: int, lo: int, hi: int) -> None:
+        cell = self._px_per_frame
+        p.fillRect(QRectF(0, 0, w, RULER_H), RAISED)
+        p.setPen(QPen(HAIRLINE))
+        p.drawLine(QPointF(0, RULER_H - 0.5), QPointF(w, RULER_H - 0.5))
+        font = p.font()
+        font.setPixelSize(10)
+        p.setFont(font)
+        every = self._label_interval()
+        minor = 1 if cell >= MINOR_TICK_MIN_PX else max(1, every // 5)
+        for f in range(lo - lo % minor, hi + 1, minor):
+            if f % every == 0:
+                continue
+            x = f * cell
+            p.setPen(QPen(SMOKE))
+            p.drawLine(QPointF(x, RULER_H - 5), QPointF(x, RULER_H - 1))
+        p.setPen(QPen(TEXT_MUTED))
+        for f in range(lo - lo % every, hi + 1, every):
+            x = f * cell
+            p.drawLine(QPointF(x, RULER_H - 10), QPointF(x, RULER_H - 1))
+            p.drawText(QRectF(x + 3, 2, RULER_MIN_PX * 2, RULER_H - 12),
+                       Qt.AlignLeft | Qt.AlignVCenter, self._ruler_label(f))
+
+    def _paint_playhead(self, p: QPainter, h: int) -> None:
+        """A handle on the ruler and a line down through every track, like a
+        video editor's playhead. It sits at the current frame's center."""
+        x = self._center_x(self._current)
+        line = QPen(PLASMA)
+        line.setWidthF(1.5)
+        p.setPen(line)
+        p.drawLine(QPointF(x, RULER_H - 8), QPointF(x, h))
+        hw = 5.5
+        handle = QPolygonF([
+            QPointF(x - hw, RULER_H - 17), QPointF(x + hw, RULER_H - 17),
+            QPointF(x + hw, RULER_H - 9), QPointF(x, RULER_H - 3), QPointF(x - hw, RULER_H - 9),
+        ])
+        path = QPainterPath()
+        path.addPolygon(handle)
+        path.closeSubpath()
+        p.fillPath(path, QColor(PLASMA))
+
+    # -- input ---------------------------------------------------------------
 
     def mousePressEvent(self, event) -> None:
-        if self._frame_count <= 0:
-            return
         self.setFocus()
         frame = self._frame_at(event.position().x())
         if event.button() == Qt.RightButton:
@@ -261,16 +361,84 @@ class TimelineBar(QWidget):
             return
         self._range_anchor = frame
         self._selected_range = None
+        self._scrubbing = True
         self.update()
         self.frame_clicked.emit(frame)
 
+    def mouseMoveEvent(self, event) -> None:
+        if not self._scrubbing:
+            return
+        frame = self._frame_at(event.position().x())
+        if frame != self._current:
+            self.frame_clicked.emit(frame)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._scrubbing = False
+
+    def wheelEvent(self, event) -> None:
+        if event.modifiers() & Qt.ControlModifier:
+            self.zoom_requested.emit(1.15 if event.angleDelta().y() > 0 else 1 / 1.15)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
     def keyPressEvent(self, event) -> None:
+        step = {Qt.Key_Left: -1, Qt.Key_Right: 1}.get(event.key())
+        if step is not None or event.key() in (Qt.Key_Home, Qt.Key_End):
+            if step is not None:
+                frame = self._current + step
+            else:
+                frame = 0 if event.key() == Qt.Key_Home else self._frame_count - 1
+            frame = max(0, min(frame, self._frame_count - 1))
+            if frame != self._current:
+                self.frame_clicked.emit(frame)
+            event.accept()
+            return
         if event.key() in (Qt.Key_Delete, Qt.Key_Backspace) and self._selected_range is not None:
             lo, hi = self._selected_range
             self.delete_range_requested.emit(lo, hi)
             event.accept()
             return
         super().keyPressEvent(event)
+
+
+class TrackHeader(QWidget):
+    """The fixed name column left of the scrolling tracks: the playhead's
+    time in the ruler row, then one rig name per track row."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setFixedWidth(HEADER_W)
+        self._time = _clock(0)
+        self._tracks: list[Track] = [Track("Scene")]
+
+    def set_state(self, time_text: str, tracks: list[Track]) -> None:
+        self._time = time_text
+        self._tracks = list(tracks) or [Track("Scene")]
+        self.setFixedHeight(int(RULER_H + TRACK_H * len(self._tracks)))
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        w = self.width()
+        p.fillRect(QRectF(0, 0, w, RULER_H), RAISED)
+        font = p.font()
+        font.setBold(True)
+        p.setFont(font)
+        p.setPen(QPen(PLASMA))
+        p.drawText(QRectF(8, 0, w - 12, RULER_H), Qt.AlignLeft | Qt.AlignVCenter, self._time)
+        for row, track in enumerate(self._tracks):
+            top = RULER_H + row * TRACK_H
+            p.fillRect(QRectF(0, top, w, TRACK_H - 1), RAISED if track.active else PANEL)
+            if track.active:
+                p.fillRect(QRectF(0, top, 3, TRACK_H - 1), PLASMA)
+            font.setBold(track.active)
+            p.setFont(font)
+            p.setPen(QPen(TEXT if track.active else TEXT_MUTED))
+            name = p.fontMetrics().elidedText(track.name, Qt.ElideRight, w - 16)
+            p.drawText(QRectF(10, top, w - 14, TRACK_H - 1), Qt.AlignLeft | Qt.AlignVCenter, name)
+        p.end()
 
 
 class EaseCurveBar(QWidget):
@@ -474,6 +642,7 @@ class TimelineWidget(QWidget):
         root.setSpacing(4)
 
         self.bar = TimelineBar()
+        self.bar.zoom_requested.connect(self._zoom_by)
         self.bar.frame_clicked.connect(self._on_bar_click)
         self.bar.frame_right_clicked.connect(self.frame_right_clicked.emit)
         self.bar.range_selected.connect(self._on_range_selected)
@@ -483,8 +652,13 @@ class TimelineWidget(QWidget):
         self.bar_scroll.setWidgetResizable(False)
         self.bar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.bar_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.bar_scroll.setFixedHeight(68)
-        root.addWidget(self.bar_scroll)
+        self.bar_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.header = TrackHeader()
+        tracks_row = QHBoxLayout()
+        tracks_row.setSpacing(0)
+        tracks_row.addWidget(self.header, 0, Qt.AlignTop)
+        tracks_row.addWidget(self.bar_scroll, 1, Qt.AlignTop)
+        self._tracks_row = tracks_row  # added below the transport row
 
         self.pending_label = QLabel("")
         self.pending_label.setVisible(False)
@@ -501,6 +675,12 @@ class TimelineWidget(QWidget):
         # Solve call and is discarded once it fires or is canceled — see
         # EditorWindow._solve_scoped_easing. Only one is ever displayed/
         # edited at a time; the toggle buttons pick which.
+        # Advanced (Tracks): per-rig rows plus the pacing curve. Off by
+        # default so a simple animation is just one timeline bar.
+        self.advanced_box = QWidget()
+        advanced = QVBoxLayout(self.advanced_box)
+        advanced.setContentsMargins(0, 0, 0, 0)
+        advanced.setSpacing(4)
         ease_row = QHBoxLayout()
         self.ease_global_btn = QPushButton("Global")
         self.ease_global_btn.setCheckable(True)
@@ -523,7 +703,13 @@ class TimelineWidget(QWidget):
         ease_row.addWidget(self.ease_scoped_btn)
         ease_row.addWidget(self.ease_clear_btn)
         ease_row.addStretch()
-        root.addLayout(ease_row)
+        advanced.addLayout(ease_row)
+        ease_strip = QHBoxLayout()
+        ease_strip.setSpacing(0)
+        ease_label = QLabel("Pacing")
+        ease_label.setFixedWidth(HEADER_W)
+        ease_label.setIndent(10)
+        ease_strip.addWidget(ease_label)
 
         self.ease_bar = EaseCurveBar()
         self.ease_bar.markers_changed.connect(self.ease_markers_changed.emit)
@@ -533,7 +719,10 @@ class TimelineWidget(QWidget):
         self.ease_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.ease_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.ease_scroll.setFixedHeight(54)
-        root.addWidget(self.ease_scroll)
+        self.ease_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        ease_strip.addWidget(self.ease_scroll, 1)
+        advanced.addLayout(ease_strip)
+        root.addWidget(self.advanced_box)
         # Keep the two strips scrolled together — they share the same frame
         # axis, so scrubbing/zooming one should carry the other along.
         self._syncing_scroll = False
@@ -558,21 +747,20 @@ class TimelineWidget(QWidget):
         self.play_btn = QPushButton("Play")
         self.play_btn.setCheckable(True)
         self.play_btn.toggled.connect(self._play_toggled)
-        self.frame_label = QLabel("Frame 0 / 23")
-        self.frame_spin = QSpinBox()
-        self.frame_spin.setRange(0, 23)
-        self.frame_spin.valueChanged.connect(self._spin_changed)
-        self.count_spin = QSpinBox()
-        self.count_spin.setRange(2, 600)
-        self.count_spin.setValue(24)
-        self.count_spin.setPrefix("len ")
-        self.count_spin.setToolTip(
-            "Timeline length in frames. Applies when you finish typing "
-            "(Enter/Tab/click away), not on every keystroke — typing \"50\" "
-            "over a shorter length used to briefly commit \"5\" first and "
-            "delete everything past frame 5."
+        self.frame_label = QLabel("0:00.00 / 0:02.00")
+        # Playhead time. Snaps to the nearest whole frame; keyboard tracking
+        # is off so typing "1.5" doesn't seek to 1s on the way.
+        self.time_spin = TimeSpin()
+        self.time_spin.setToolTip("Playhead time. Snaps to the nearest frame.")
+        self.time_spin.valueChanged.connect(self._spin_changed)
+        self.length_spin = TimeSpin("len ")
+        self.length_spin.setToolTip(
+            "Timeline length in seconds, rounded to whole frames. Applies when "
+            "you finish typing (Enter/Tab/click away), not on every keystroke — "
+            "typing \"5\" over a shorter length used to briefly commit a partial "
+            "value first and delete everything past it."
         )
-        self.count_spin.editingFinished.connect(self._count_changed)
+        self.length_spin.editingFinished.connect(self._count_changed)
         self.copy_btn = QPushButton("Copy")
         self.copy_btn.clicked.connect(self.copy_requested.emit)
         self.paste_btn = QPushButton("Paste")
@@ -613,11 +801,15 @@ class TimelineWidget(QWidget):
         self.onion_spin.setPrefix("±")
         self.onion_spin.setToolTip("How many frames of ghosting to show on each side.")
         self.onion_spin.valueChanged.connect(self.onion_range_changed.emit)
+        self.tracks_btn = QPushButton("Tracks ▸")
+        self.tracks_btn.setCheckable(True)
+        self.tracks_btn.setToolTip("Advanced: a row per rig, plus the pacing (ease) curve Solve uses.")
+        self.tracks_btn.toggled.connect(self._set_advanced)
 
         # Only controls that mutate frame *data* lock during a pending Solve.
         # Scrubbing (prev/next/spin/bar/play) stays available per MVP spec.
         self._lockable = (
-            self.count_spin,
+            self.length_spin,
             self.mark_btn,
             self.clear_btn,
             self.copy_btn,
@@ -626,7 +818,7 @@ class TimelineWidget(QWidget):
         row.addWidget(self.zoom_out_btn)
         row.addWidget(self.zoom_in_btn)
         row.addWidget(self.prev_btn)
-        row.addWidget(self.frame_spin)
+        row.addWidget(self.time_spin)
         row.addWidget(self.next_btn)
         row.addWidget(self.play_btn)
         for w in self._lockable:
@@ -637,15 +829,26 @@ class TimelineWidget(QWidget):
         row.addWidget(self.blend_btn)
         row.addWidget(self.onion_btn)
         row.addWidget(self.onion_spin)
+        row.addWidget(self.tracks_btn)
         row.addStretch()
-        root.addLayout(row)
+        # Transport/controls on top, then the ruler + tracks — the way video
+        # and motion editors stack them.
+        root.insertLayout(0, row)
+        root.insertLayout(1, self._tracks_row)
+        root.addStretch(1)
 
         self._current = 0
         self._frame_count = 24
+        self._fps = 12.0
         self._set_frames: set[int] = set()
         self._pending: set[int] = set()
         self._ease_mode = "global"
         self._block = False
+
+        self._tracks: list[Track] = []
+        self._advanced = get_timeline_advanced()
+        self.tracks_btn.setChecked(self._advanced)
+        self._set_advanced(self._advanced)
 
         self._apply_theme_colors()
         theme_mod.theme_manager.theme_changed.connect(self._apply_theme_colors)
@@ -666,25 +869,44 @@ class TimelineWidget(QWidget):
         scoped_available: bool = False,
         fps: float = 12.0,
         blend_gaps: bool = True,
+        tracks: list[Track] | None = None,
     ) -> None:
+        """`set_frames` is every frame Set on any visible rig; `tracks` breaks
+        that down per rig for display (defaults to a single "Scene" row)."""
         self._block = True
         self.fps_spin.setValue(round(fps))
         self.blend_btn.setChecked(blend_gaps)
+        self._fps = fps
         self._frame_count = max(1, frame_count)
         self._current = max(0, min(current, self._frame_count - 1))
         self._set_frames = set(set_frames)
         self._pending = set(pending or ())
-        self.frame_spin.setRange(0, self._frame_count - 1)
-        self.frame_spin.setValue(self._current)
-        self.count_spin.setValue(self._frame_count)
-        self.bar.set_state(self._frame_count, self._current, self._set_frames, self._pending)
+        step = frame_to_seconds(1, fps)
+        self.time_spin.setRange(0.0, frame_to_seconds(self._frame_count - 1, fps))
+        self.time_spin.setSingleStep(step)
+        self.time_spin.setValue(frame_to_seconds(self._current, fps))
+        self.length_spin.setRange(frame_to_seconds(2, fps), frame_to_seconds(600, fps))
+        self.length_spin.setSingleStep(step)
+        self.length_spin.setValue(frame_to_seconds(self._frame_count, fps))
+        self._tracks = tracks or []
+        if self._advanced and self._tracks:
+            tracks = self._tracks
+        else:
+            tracks = [Track("Timeline", set(self._set_frames), True)]
+        self.bar.set_state(self._frame_count, self._current, tracks, self._pending, fps, blend_gaps)
+        self.header.set_state(format_time(self._current, fps), tracks)
+        # Height follows the number of tracks; the horizontal scrollbar sits under them.
+        self.bar_scroll.setFixedHeight(self.bar.content_height()
+                                       + self.bar_scroll.horizontalScrollBar().sizeHint().height())
         if self._current in self._pending:
             tag = "  (Posed — pending Solve)"
         elif self._current in self._set_frames:
             tag = "  (Set)"
         else:
             tag = "  (Unset)"
-        self.frame_label.setText(f"Frame {self._current} / {self._frame_count - 1}{tag}")
+        self.frame_label.setText(
+            f"{format_time(self._current, fps)} / {format_time(self._frame_count, fps)}{tag}"
+        )
 
         self._ease_mode = ease_mode
         self.ease_bar.set_frame_count(self._frame_count)
@@ -696,6 +918,16 @@ class TimelineWidget(QWidget):
 
         self._scroll_to_current()
         self._block = False
+
+    def _set_advanced(self, on: bool) -> None:
+        self._advanced = on
+        set_timeline_advanced(on)
+        self.tracks_btn.setText("Tracks ▾" if on else "Tracks ▸")
+        self.advanced_box.setVisible(on)
+        if not self._block:
+            self.set_state(self._frame_count, self._current, self._set_frames, self._pending,
+                           dict(self.ease_bar._markers), self._ease_mode, self.ease_scoped_btn.isEnabled(),
+                           self._fps, self.blend_btn.isChecked(), self._tracks)
 
     def _blend_toggled(self, on: bool) -> None:
         if not self._block:
@@ -771,16 +1003,22 @@ class TimelineWidget(QWidget):
         if self._current < self._frame_count - 1:
             self.frame_changed.emit(self._current + 1)
 
-    def _spin_changed(self, value: int) -> None:
+    def _spin_changed(self, seconds: float) -> None:
         if self._block:
             return
-        if value != self._current:
-            self.frame_changed.emit(value)
+        frame = max(0, min(seconds_to_frame(seconds, self._fps), self._frame_count - 1))
+        if frame != self._current:
+            self.frame_changed.emit(frame)
+        else:
+            # Snapped back onto the current frame: show its exact time again.
+            self._block = True
+            self.time_spin.setValue(frame_to_seconds(frame, self._fps))
+            self._block = False
 
     def _count_changed(self) -> None:
         if self._block:
             return
-        self.frame_count_changed.emit(self.count_spin.value())
+        self.frame_count_changed.emit(seconds_to_frame(self.length_spin.value(), self._fps))
 
     def _play_toggled(self, on: bool) -> None:
         self._playing = on
@@ -791,7 +1029,7 @@ class TimelineWidget(QWidget):
         set_count = sum(1 for f in range(lo, hi + 1) if f in self._set_frames)
         unset_count = (hi - lo + 1) - set_count
         self.range_label.setText(
-            f"Frames {lo}–{hi} selected · {set_count} Set / {unset_count} Unset "
+            f"{format_span(lo, hi, self._fps)} selected · {set_count} Set / {unset_count} Unset "
             "— press Delete to clear or remove"
         )
         self.range_label.setVisible(True)
@@ -799,9 +1037,9 @@ class TimelineWidget(QWidget):
     def _on_delete_range_requested(self, lo: int, hi: int) -> None:
         set_count = sum(1 for f in range(lo, hi + 1) if f in self._set_frames)
         box = QMessageBox(self)
-        box.setWindowTitle("Delete frames")
+        box.setWindowTitle("Delete range")
         box.setText(
-            f"Frames {lo}–{hi} ({hi - lo + 1} frames, {set_count} Set).\n\n"
+            f"{format_span(lo, hi, self._fps)} ({format_time(hi - lo + 1, self._fps)}, {set_count} Set).\n\n"
             "Clear their pose data (they become Unset, timeline length stays "
             "the same), or remove them outright and shift everything after "
             "them left?"

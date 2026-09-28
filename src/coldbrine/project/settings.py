@@ -7,6 +7,7 @@ _ZOOM_TO_FOCUS_KEY = "zoom_to_focus"
 _SHOW_FRAME_BORDER_KEY = "show_frame_border"
 _GPU_CANVAS_KEY = "gpu_canvas"
 _BLOCK_COMPOSITING_KEY = "block_compositing"
+_TIMELINE_ADVANCED_KEY = "timeline_advanced"
 
 
 def get_theme_id() -> str:
@@ -53,3 +54,11 @@ def get_block_compositing() -> bool:
 
 def set_block_compositing(enabled: bool) -> None:
     QSettings().setValue(_BLOCK_COMPOSITING_KEY, enabled)
+
+
+def get_timeline_advanced() -> bool:
+    return QSettings().value(_TIMELINE_ADVANCED_KEY, False, type=bool)
+
+
+def set_timeline_advanced(on: bool) -> None:
+    QSettings().setValue(_TIMELINE_ADVANCED_KEY, on)
