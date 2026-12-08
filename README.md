@@ -1,5 +1,9 @@
 # Coldbrine
 
+<p align="center">
+  <img src="assets/branding/coldbrine-mark.svg" alt="Coldbrine logo" width="160">
+</p>
+
 **A Python-first 2D skeletal rigging and animation editor.**
 
 Coldbrine is a desktop tool for building reusable 2D character rigs, posing them, and creating animations from those rigs. Its workflow is built around editable skeletons, elastic joints, reusable rig components, and a shared project timeline.
