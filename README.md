@@ -34,6 +34,16 @@ Coldbrine is an open-source desktop application for building 2D character rigs a
 
 The project is in **early development (0.1.0)**. The core rigging workflow, animation timeline, and export paths are actively evolving.
 
+## The editor
+
+<p align="center">
+  <img src="assets/4-ixyBW-WumrBB6PoN2oVlPOQYLe3JF-yxIgZ8CxkeKqohtfXTto8aZ44kzq0Qq14sAoJkYUQ-Qb8YDu93dvW-Y0vfptFU7IvdjpmQtEKoCEAHt39MW2KnGURPBj1zCPJa8ySxzHoEDVKk2YV_cm_8xI7p7fpDBm-IHpLpWogW164JLaY5Bqkz7lJZiPLsuX.jpg" alt="Coldbrine editor mockup showing the rigging workspace, character viewport, bone list, properties panel, and animation timeline" width="100%">
+</p>
+
+<p align="center">
+  <sub>A look at the editing experience: rig controls, artwork viewport, bone properties, and a shared animation timeline.</sub>
+</p>
+
 ## Features
 
 <table>
