@@ -35,7 +35,7 @@ marks the two endpoints explicitly, every time.
 - While arranging a frame, the only available actions are **drag**
   (position) and **rotate**. No structural edits are possible in Animate
   mode: no length handles, no creating/deleting bones/pivots/images, no
-  editing groups/anchors/pins. Those are set once in Edit mode and simply
+  editing groups/pins. Those are set once in Edit mode and simply
   take effect during posing and during Solve.
 - The elastic solver reacts live while arranging a frame, exactly as it does
   in Edit mode — dragging one pivot causes the rest of the rig to settle
@@ -58,7 +58,7 @@ inputs for:
    interpolation methods are explicitly deferred, see Out of Scope).
 4. At each in-between frame, the elastic solver runs using the interpolated
    changed-pivot positions, so the rest of the rig (elastic give, bone
-   rigidity, pins, anchors, fused groups) reacts and settles naturally.
+   rigidity, pins, fused groups) reacts and settles naturally.
 5. **Bake** the result: store the solved pivot positions for every frame in
    the segment (both endpoints become Set again). This overwrites any data
    previously stored in that range.
@@ -112,7 +112,7 @@ been fully baked — the editor is never guessing which frame you meant.
   by hand-arranging or by Solve.
 - A **segment** = the range of frames between two Set frames that a single
   Solve call fills in.
-- Groups, anchors, pins, rigid bones, and elastic give are Edit-mode-defined
+- Groups, pins, rigid bones, and elastic give are Edit-mode-defined
   rig properties. They are not animate-mode-specific — they apply
   identically whether posing by hand or during Solve's per-frame solver
   runs.
@@ -151,7 +151,7 @@ been fully baked — the editor is never guessing which frame you meant.
 | Fusing a Limb's mount pivot onto a host pivot | Mounting |
 
 "Solve" is a deliberate choice over "tween" — the operation is a physics
-solve (elastic joints, bone-length rigidity, pins/anchors all react), not a
+solve (elastic joints, bone-length rigidity, pins all react), not a
 naive linear average of two poses. Worth preserving this distinction in any
 future implementation notes so the behavior isn't accidentally simplified
 into plain interpolation.

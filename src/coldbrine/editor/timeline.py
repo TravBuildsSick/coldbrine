@@ -27,6 +27,7 @@ from ..theme import (
     ABYSS, ACID, HAIRLINE, ION, PANEL, PLASMA, RAISED, SMOKE, TEXT, TEXT_MUTED,
 )
 from PySide6.QtWidgets import (
+    QComboBox,
     QDoubleSpinBox,
     QHBoxLayout,
     QLabel,
@@ -630,6 +631,7 @@ class TimelineWidget(QWidget):
     frames_remove_requested = Signal(int, int)
     onion_skin_toggled = Signal(bool)
     onion_range_changed = Signal(int)
+    onion_mode_changed = Signal(str)
     ease_mode_toggled = Signal(str)  # "global" or "scoped"
     ease_markers_changed = Signal(object)  # dict[int, float] — see EaseCurveBar.markers_changed
 
@@ -782,8 +784,8 @@ class TimelineWidget(QWidget):
         self.onion_btn = QPushButton("Onion Skin")
         self.onion_btn.setCheckable(True)
         self.onion_btn.setToolTip(
-            "Show faint ghosts of nearby frames — magenta behind, teal ahead — "
-            "to preview motion while posing."
+            "Show faint ghosts of other keyframes — magenta behind, teal ahead — "
+            "to preview motion while posing. Pick which ones with the box beside it."
         )
         self.onion_btn.toggled.connect(self.onion_skin_toggled.emit)
         self.blend_btn = QPushButton("Blend gaps")
@@ -799,8 +801,17 @@ class TimelineWidget(QWidget):
         self.onion_spin.setRange(1, 5)
         self.onion_spin.setValue(1)
         self.onion_spin.setPrefix("±")
-        self.onion_spin.setToolTip("How many frames of ghosting to show on each side.")
+        self.onion_spin.setToolTip("How many ghost frames to show (on each side, for Keys).")
         self.onion_spin.valueChanged.connect(self.onion_range_changed.emit)
+        self.onion_mode_box = QComboBox()
+        self.onion_mode_box.addItem("Keys", "keys")
+        self.onion_mode_box.addItem("Last solved", "solved")
+        self.onion_mode_box.setToolTip(
+            "Keys: ghost the previous and next keyframes you posed yourself.\n"
+            "Last solved: ghost the last frame(s) a Solve generated before this one."
+        )
+        self.onion_mode_box.currentIndexChanged.connect(
+            lambda _i: self.onion_mode_changed.emit(self.onion_mode_box.currentData()))
         self.tracks_btn = QPushButton("Tracks ▸")
         self.tracks_btn.setCheckable(True)
         self.tracks_btn.setToolTip("Advanced: a row per rig, plus the pacing (ease) curve Solve uses.")
@@ -829,6 +840,7 @@ class TimelineWidget(QWidget):
         row.addWidget(self.blend_btn)
         row.addWidget(self.onion_btn)
         row.addWidget(self.onion_spin)
+        row.addWidget(self.onion_mode_box)
         row.addWidget(self.tracks_btn)
         row.addStretch()
         # Transport/controls on top, then the ruler + tracks — the way video

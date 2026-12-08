@@ -5,13 +5,13 @@ from PySide6.QtGui import QBrush, QColor, QGuiApplication, QPainter, QPen, QPixm
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (QGraphicsEllipseItem, QGraphicsItem, QGraphicsLineItem,
     QGraphicsPixmapItem, QGraphicsRectItem, QGraphicsSimpleTextItem, QGraphicsScene, QGraphicsView, QRubberBand, QWidget)
-from .renderer import BoneItem, ImageLayerItem, LengthHandleItem, PivotItem, TendonItem, tinted_pixmap
+from .renderer import BoneItem, ImageLayerItem, bone_pen, LengthHandleItem, PivotItem, TendonItem, tinted_pixmap
 from ..editor.tools import Tool
 from ..editor.edit_mode import EditMode
 from ..model import apply_attachments, apply_pose, capture_pose, resolve_frame
 from ..project.settings import get_gpu_canvas, get_zoom_to_focus
 from .. import theme as theme_mod
-from ..theme import ANCHOR, BONE, CANVAS, ION, ONION_AFTER, ONION_BEFORE, PLASMA, TEXT, TEXT_MUTED
+from ..theme import BONE, CANVAS, ION, ONION_AFTER, ONION_BEFORE, PLASMA, TEXT, TEXT_MUTED
 
 # Onion ghost opacity for the nearest frame; each frame further away fades by
 # ONION_FALLOFF on top of that (so range=3 gives a visibly receding trail
@@ -114,9 +114,21 @@ class RigCanvas(QGraphicsView):
         # current pose. See set_onion_skin / _build_onion_skins.
         self.onion_skin_enabled = False
         self.onion_range = 1
+        # "keys": the nearest keyframes the user posed, before and after.
+        # "solved": the last frames a Solve generated, before only.
+        self.onion_mode = "keys"
         # Frame border guide (Project.frame). The editor owns this flag and
         # the persisted preference behind it; see set_frame_border_visible.
         self.show_frame_border = True
+        self._image_ranks: dict[str, int] = {}
+        # Bone line width in scene units (a per-user preference the editor owns).
+        self.bone_width = 4.0
+        self.pivot_size = 7.0
+        # Length handles: radius, and whether they are drawn / grabbable at all.
+        # Off by default: dragging a handle is the only way to resize a bone
+        # on the canvas (the inspector's Length field is the other).
+        self.handle_size = 6.0
+        self.show_handles = False
 
     def set_gpu_rendering(self, enabled: bool) -> None:
         """Draw the canvas with OpenGL instead of Qt's software rasterizer.
@@ -148,8 +160,10 @@ class RigCanvas(QGraphicsView):
         self.skeleton = skeleton
         self.rebuild()
 
-    def set_onion_skin(self, enabled: bool, onion_range: int | None = None) -> None:
+    def set_onion_skin(self, enabled: bool, onion_range: int | None = None, mode: str | None = None) -> None:
         self.onion_skin_enabled = enabled
+        if mode in ("keys", "solved"):
+            self.onion_mode = mode
         if onion_range is not None:
             self.onion_range = max(1, onion_range)
         self.rebuild()
@@ -171,6 +185,22 @@ class RigCanvas(QGraphicsView):
         self.pin_source = None
 
     # -- rendering --------------------------------------------------------
+
+    def set_bone_width(self, width: float) -> None:
+        self.bone_width = width
+        self.rebuild()
+
+    def set_pivot_size(self, radius: float) -> None:
+        self.pivot_size = radius
+        self.rebuild()
+
+    def set_handle_size(self, radius: float) -> None:
+        self.handle_size = radius
+        self.rebuild()
+
+    def set_handles_visible(self, visible: bool) -> None:
+        self.show_handles = visible
+        self.rebuild()
 
     def set_frame_border_visible(self, visible: bool) -> None:
         self.show_frame_border = visible
@@ -202,6 +232,10 @@ class RigCanvas(QGraphicsView):
         skeletons = self._skeletons()
         for skeleton in skeletons:
             skeleton.sync_pins()
+        # One front-to-back order across all rigs, the same one the Layers panel lists.
+        project = getattr(self.editor, "project", None)
+        self._image_ranks = ({img.id: n for n, (_rig, img) in enumerate(project.image_stack())}
+                             if project is not None and hasattr(project, "image_stack") else {})
 
         if self.mode.name == "Animate" and self.rigid_pivot_id is None:
             # Live-follow while posing a target rig. Skipped during a
@@ -280,7 +314,7 @@ class RigCanvas(QGraphicsView):
             content.rotate(t.rotation)
             content.scale(t.scale * image.scale_x, t.scale * image.scale_y)
             item.setTransform(content)
-            item.setZValue(-1000 + image.z_index)
+            item.setZValue(-1000 + self._image_ranks.get(image.id, image.z_index))
             item.setOpacity(1.0 if image.bound else 0.7)
             self.scene.addItem(item)
             self._track(("image", image.id), item, skeleton)
@@ -288,7 +322,7 @@ class RigCanvas(QGraphicsView):
         chrome_opacity = 1.0 if active else INACTIVE_RIG_OPACITY
         for bone in skeleton.bones.values():
             ax, ay, bx, by = skeleton.bone_segment(bone)
-            item = BoneItem(bone.id)
+            item = BoneItem(bone.id, self.bone_width)
             item.setLine(ax, ay, bx, by)
             item.setOpacity(chrome_opacity)
             self.scene.addItem(item)
@@ -301,9 +335,10 @@ class RigCanvas(QGraphicsView):
                 self.scene.addItem(tendon)
             # Length handles are Edit-mode structure chrome, and only for the
             # rig actually being edited.
-            if active and self.mode.name != "Animate" and not skeleton.is_effectively_locked(bone.id):
+            if (active and self.show_handles and self.mode.name != "Animate"
+                    and not skeleton.is_effectively_locked(bone.id)):
                 hx, hy = self._length_handle_pos(bone)
-                handle = LengthHandleItem(bone.id)
+                handle = LengthHandleItem(bone.id, radius=self.handle_size)
                 handle.setPos(hx, hy)
                 handle.setZValue(50)
                 self.scene.addItem(handle)
@@ -311,7 +346,7 @@ class RigCanvas(QGraphicsView):
 
         for pivot in skeleton.pivots.values():
             helper = pivot.on_bone in skeleton.bones
-            item = PivotItem(pivot.id, radius=4.0 if helper else 7.0, helper=helper)
+            item = PivotItem(pivot.id, radius=self.pivot_size * 4 / 7 if helper else self.pivot_size, helper=helper)
             item.setPos(pivot.x, pivot.y)
             item.setZValue(20)
             item.setOpacity(chrome_opacity)
@@ -331,8 +366,10 @@ class RigCanvas(QGraphicsView):
         return bx + dx / d * gap, by + dy / d * gap
 
     def _build_onion_skins(self) -> None:
-        """Draw faint ghost copies of nearby frames' bound images behind the
-        current pose. Only bound images are ghosted — an unbound (free-
+        """Draw faint ghost copies of nearby keyframes' bound images behind the
+        current pose. Which frames: the user's own keys either side of the
+        playhead (default), or the last Solve-generated frames before it —
+        see onion_mode. Only bound images are ghosted — an unbound (free-
         floating) image doesn't move with the pose, so a ghost of it would
         just be a tinted duplicate of what's already on screen.
 
@@ -351,18 +388,23 @@ class RigCanvas(QGraphicsView):
         rigs = [r for r in project.rigs.values() if r.active]
         current = [(rig.skeleton, capture_pose(rig.skeleton)) for rig in rigs]
         try:
-            for distance in range(1, self.onion_range + 1):
-                self._draw_onion_frame(anim_frame - distance, distance, rigs, ONION_BEFORE)
-            for distance in range(1, self.onion_range + 1):
-                self._draw_onion_frame(anim_frame + distance, distance, rigs, ONION_AFTER)
+            if self.onion_mode == "solved":
+                frames = sorted({f for r in rigs for f in r.animation.solved_frames()})
+                after: list[int] = []
+            else:
+                frames = sorted({f for r in rigs for f in r.animation.user_frames()})
+                after = [f for f in frames if f > anim_frame][:self.onion_range]
+            before = [f for f in frames if f < anim_frame][::-1][:self.onion_range]
+            for distance, frame in enumerate(before, 1):
+                self._draw_onion_frame(frame, distance, rigs, ONION_BEFORE)
+            for distance, frame in enumerate(after, 1):
+                self._draw_onion_frame(frame, distance, rigs, ONION_AFTER)
         finally:
             for skeleton, pose in current:
                 apply_pose(skeleton, pose)
 
     def _draw_onion_frame(self, frame: int, distance: int, rigs, tint: QColor) -> None:
         if frame < 0 or frame >= self.editor.project.animation.frame_count:
-            return
-        if not any(r.animation.pose_for_display(frame) for r in rigs):
             return
         resolve_frame(rigs, frame)
         opacity = ONION_MAX_OPACITY * (ONION_FALLOFF ** (distance - 1))
@@ -414,13 +456,7 @@ class RigCanvas(QGraphicsView):
             if kind == "bone":
                 chosen = object_id in sel.bone_ids
                 b = owner.bones.get(object_id)
-                if chosen:
-                    colour, width = PLASMA, 5
-                elif b and b.anchor:
-                    colour, width = ANCHOR, 4
-                else:
-                    colour, width = BONE, 4
-                item.setPen(item.pen().__class__(colour, width))
+                item.setPen(bone_pen(PLASMA if chosen else BONE, self.bone_width, selected=chosen))
             elif kind == "pivot":
                 if object_id in sel.pivot_ids or object_id == fuse_partner:
                     item.setBrush(QBrush(PLASMA))
@@ -542,8 +578,7 @@ class RigCanvas(QGraphicsView):
             else:
                 self.editor.select_pivot(pivot_id)
             if (pivot_id in self.editor.selection.pivot_ids
-                    and not self.skeleton.pivots[pivot_id].pinned_to
-                    and not self.skeleton.is_pivot_anchored(pivot_id)):
+                    and not self.skeleton.pivots[pivot_id].pinned_to):
                 self.drag_pivot_id = pivot_id
                 self._last_scene = scene_pos
                 self._dragging = True
@@ -553,7 +588,7 @@ class RigCanvas(QGraphicsView):
                 self.editor.toggle_bone(bone_id)
             elif bone_id not in self.editor.selection.bone_ids:
                 self.editor.select_bone(bone_id)
-            if bone_id in self.editor.selection.bone_ids and not self.skeleton.bones[bone_id].anchor:
+            if bone_id in self.editor.selection.bone_ids:
                 self.drag_bone_id = bone_id
                 self._last_scene = scene_pos
                 self._dragging = True
@@ -929,7 +964,7 @@ class RigCanvas(QGraphicsView):
             self._add_ghost_pivot(QPointF(pivot.x, pivot.y) if pivot else cursor, snapped=pivot is not None)
             return
         line = QGraphicsLineItem(start.x(), start.y(), cursor.x(), cursor.y())
-        pen = QPen(BONE, 4)
+        pen = bone_pen(BONE, self.bone_width)
         pen.setStyle(Qt.DashLine)
         line.setPen(pen)
         self._add_ghost(line, opacity=0.6)
@@ -1069,7 +1104,9 @@ class RigCanvas(QGraphicsView):
         return best
 
     def _length_handle_at(self, pos: QPointF) -> str | None:
-        best, best_d = None, self._threshold(10)
+        if not self.show_handles:
+            return None
+        best, best_d = None, self._threshold(max(10.0, self.handle_size + 4))
         for bone in self.skeleton.bones.values():
             if self.skeleton.is_effectively_locked(bone.id):
                 continue
@@ -1089,7 +1126,8 @@ class RigCanvas(QGraphicsView):
 
     def _bone_at(self, pos: QPointF, skeleton=None) -> str | None:
         skeleton = skeleton or self.skeleton
-        best, best_d = None, self._threshold(10)
+        # Wide bones stay grabbable across their whole drawn width.
+        best, best_d = None, max(self._threshold(10), self.bone_width * 0.75)
         for bone in skeleton.bones.values():
             ax, ay, bx, by = skeleton.bone_segment(bone)
             dx, dy = bx - ax, by - ay
@@ -1107,7 +1145,9 @@ class RigCanvas(QGraphicsView):
         for (kind, image_id), item in self.items.items():
             if kind != "image" or self._owner.get((kind, image_id)) is not skeleton:
                 continue
-            if item.mapRectToScene(item.boundingRect()).contains(pos):
+            # Transparent pixels aren't part of the hitbox, so a layer never
+            # steals clicks from one beneath it where it isn't actually drawn.
+            if item.opaque_at(item.mapFromScene(pos)):
                 if hit is None or item.zValue() >= self.items[("image", hit)].zValue():
                     hit = image_id
         return hit

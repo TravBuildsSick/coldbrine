@@ -1,7 +1,7 @@
 from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
-from ..model import Animation, Collider, Skeleton
+from ..model import Animation, Collider, ImageLayer, Skeleton
 from ..model.rig import Rig
 
 
@@ -99,6 +99,47 @@ class Project:
         self.sync_obstacles()
         return rig
 
+    # -- image layer stacking ------------------------------------------------
+
+    def image_stack(self) -> list[tuple[Rig, ImageLayer]]:
+        """Every image of every rig, back to front — the one stacking order
+        the canvas and export both draw in. z_index is only unique within a
+        rig, so ties (two rigs that both start numbering at 1) break by rig
+        order, then by the image's order inside its rig."""
+        entries = [(img.z_index, ri, ii, rig, img)
+                   for ri, rig in enumerate(self.rigs.values())
+                   for ii, img in enumerate(rig.skeleton.images.values())]
+        entries.sort(key=lambda e: e[:3])
+        return [(e[3], e[4]) for e in entries]
+
+    def restack_images(self, front_to_back: list[str]) -> None:
+        """Reorder the listed images (ids, front first) and renumber z_index
+        so every image has a unique place in the stack. Images not listed —
+        those of hidden rigs — keep their slots; the listed ones are dealt
+        back into the slots the listed ones already occupied."""
+        order = [img for _rig, img in self.image_stack()]
+        by_id = {img.id: img for img in order}
+        wanted = [by_id[i] for i in dict.fromkeys(reversed(front_to_back)) if i in by_id]
+        slots = [i for i, img in enumerate(order) if img in wanted]
+        for slot, img in zip(slots, wanted):
+            order[slot] = img
+        for z, img in enumerate(order):
+            img.z_index = z
+
+    def move_image(self, image_id: str, direction: int) -> bool:
+        """Move a visible image one step toward the viewer (direction > 0)
+        or away (< 0) among the visible images. False if it can't move."""
+        visible = [img.id for rig, img in reversed(self.image_stack()) if rig.active]
+        if image_id not in visible:
+            return False
+        i = visible.index(image_id)
+        j = i - (1 if direction > 0 else -1)
+        if not 0 <= j < len(visible):
+            return False
+        visible[i], visible[j] = visible[j], visible[i]
+        self.restack_images(visible)
+        return True
+
     def sync_obstacles(self) -> None:
         """Point every rig's skeleton at the project's one floors/walls list."""
         for rig in self.rigs.values():
@@ -138,6 +179,7 @@ class Project:
             anim.frame_count = count
             for f in [f for f in anim.poses if f >= count]:
                 del anim.poses[f]
+            anim.solved = {f for f in anim.solved if f < count}
 
     def set_blend_gaps(self, enabled: bool) -> None:
         for rig in self.rigs.values():

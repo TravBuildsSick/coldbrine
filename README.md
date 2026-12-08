@@ -8,7 +8,6 @@ Python-first 2D skeletal rigging and animation editor.
 - **Edit mode** for building a skeleton, **Animate mode** for posing it and building an animation (see below). Structural edits (bones, pivots, images, groups, pins) only happen in Edit mode; Animate mode is pose-only.
 - Bones have two first-class pivots, a fixed length (never stretched by dragging), rotation, and hierarchy.
 - Joints are elastic: each pivot has a "give" that lets it drift from where the rigid bones would place it, easing toward a natural limit. A bone can be marked **Rigid** to remove all give.
-- **Anchor** a bone so it only ever moves when you drag it directly — pulls from elsewhere in the rig never touch it.
 - **Bone groups ("folders")**: organize bones into a named group in the tree; locking a group fuses its bones into one rigid unit — dragging any member carries the rest of the group along.
 - Pivots can be pinned to another pivot, or pinned onto a sliding point along another bone (with a **Slide on bone** control in the inspector to move that point afterward) — or merged into an existing pivot.
 - **Box select** (marquee): drag a rectangle to select every bone (or, failing that, every pivot) fully enclosed by it; Shift/Ctrl adds to the current selection. Available in both Edit and Animate mode.
@@ -75,7 +74,6 @@ uv run pytest   # model-layer tests (no GUI)
 - **Import PNG**: bring a transparent PNG into the scene as a free layer (shows up under "— assets —" in the tree, with a name that's kept unique). Adjust **Scale X / Scale Y** and **Flip H / Flip V** while it's free, then select ≥2 joints via the inspector's attachment-point dropdowns (prefilled with a guess) and hit **Attach** — the image then tracks those joints and scales when bone lengths change.
 - **Length handle**: the pink dot just past a bone's end. Drag it to move the joint and resize the bone (hidden when the bone is Rigid or in a fused/locked group).
 - **Rigid** (inspector): locks a bone's length so joints on it never drift.
-- **Anchor** (inspector): the bone only moves when you drag it directly — other bones tugging on the rig never move it.
 - **Group / Ungroup** (toolbar): fold selected bones into a named folder; the inspector's **Fuse group** checkbox locks them into one rigid unit.
 - **Duplicate** (toolbar, `Ctrl+D`): copy the selected bones/pivots/image as a detached, renamed copy, offset slightly.
 - **Flip H / Flip V** (`H` / `V`): mirror the selected bones/pivots, or the selected image, about its own bounding box.

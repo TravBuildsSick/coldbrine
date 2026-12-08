@@ -43,7 +43,6 @@ PLASMA = QColor()   # selection, playhead, scoped-easing accent
 ACID = QColor()     # "Set" timeline cells
 GEL = QColor()      # length handles, primary action
 SHEEN = QColor()    # hover / secondary highlight
-ANCHOR = QColor()   # anchor bones (the one deliberately warm/muted note)
 
 # --- Onion skin (Animate mode ghost frames) --------------------------------
 # Independently themeable (not forced aliases) — see Theme.onion_before/after
@@ -125,7 +124,6 @@ def apply_theme(theme_id: str) -> None:
     ACID.setNamedColor(theme.acid)
     GEL.setNamedColor(theme.gel)
     SHEEN.setNamedColor(theme.sheen)
-    ANCHOR.setNamedColor(theme.anchor)
     ONION_BEFORE.setNamedColor(theme.resolved_onion_before())
     ONION_AFTER.setNamedColor(theme.resolved_onion_after())
     TEXT.setNamedColor(theme.text)

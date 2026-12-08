@@ -47,6 +47,32 @@ class Skeleton:
                     moved = True
         return moved
 
+    def _stiff_collide(self, grabbed: str) -> bool:
+        """Push the whole rig out of every floor/wall as one rigid piece —
+        unlike collide(), which pushes each joint out independently and, if
+        applied here, would compress the bones between a joint that's been
+        pushed out and one (like `grabbed`) that keeps moving. Repeatedly
+        finds whichever pivot needs the biggest push-out and applies that
+        same offset to every pivot, until nothing's left inside."""
+        if not self.obstacles:
+            return False
+        moved = False
+        for _ in range(8):
+            worst, worst_mag = None, 1e-9
+            for pid, pivot in self.pivots.items():
+                if pid == grabbed or pivot.on_bone in self.bones or pivot.pinned_to in self.pivots:
+                    continue
+                for obstacle in self.obstacles:
+                    x, y = obstacle.push_out(pivot.x, pivot.y)
+                    mag = hypot(x - pivot.x, y - pivot.y)
+                    if mag > worst_mag:
+                        worst_mag, worst = mag, (x - pivot.x, y - pivot.y)
+            if worst is None:
+                break
+            self._translate_pivots(self.pivots, *worst)
+            moved = True
+        return moved
+
     def add_pivot(self, pivot: Pivot) -> Pivot:
         self.pivots[pivot.id] = pivot
         return pivot
@@ -103,12 +129,6 @@ class Skeleton:
 
     def bones_for_pivot(self, pivot_id: str) -> list[Bone]:
         return [b for b in self.bones.values() if pivot_id in (b.start_pivot_id, b.end_pivot_id)]
-
-    def is_pivot_anchored(self, pivot_id: str) -> bool:
-        """True if this pivot is an endpoint of an anchor bone — meant to
-        stay put, so it shouldn't be directly draggable either (see solve(),
-        which already refuses to drag an anchor bone's own rod apart)."""
-        return any(b.anchor for b in self.bones_for_pivot(pivot_id))
 
     def bone_segment(self, bone: Bone) -> tuple[float, float, float, float]:
         """The bone drawn as a rigid rod: from its start pivot, exactly `length` toward its end pivot."""
@@ -754,16 +774,10 @@ class Skeleton:
         an invariant here: the only thing that flexes is how far a shared joint is
         allowed to drift from where each rigid bone would place it, governed by the
         joint pivot's elasticity with a gentle, progressively firmer pull-back.
-        `fixed` pivots stay exactly where they are, like anchor bones' ends.
+        `fixed` pivots stay exactly where they are.
         """
         held = set(anchors)
         fixed = set(fixed)
-
-        anchored: set[str] = set()
-        for b in self.bones.values():
-            if b.anchor:
-                anchored.add(b.start_pivot_id)
-                anchored.add(b.end_pivot_id)
 
         def hard_fixed(pid: str) -> bool:
             # Structurally immovable — nothing the solver does can budge it.
@@ -772,7 +786,7 @@ class Skeleton:
             # same bone, rather than being exempted from that bone's rigid
             # length the moment both ends look "fixed" for any reason.
             p = self.pivots.get(pid)
-            return bool(p and (pid in anchored or pid in fixed or p.pinned_to in self.pivots
+            return bool(p and (pid in fixed or p.pinned_to in self.pivots
                                or p.on_bone in self.bones))
 
         for _ in range(max(1, iterations)):
@@ -793,10 +807,8 @@ class Skeleton:
                         # neither has a valid move to make here.
                         continue
                     # Exactly one end is currently held. A live drag always
-                    # contests a static lock on that same point — even one
-                    # from this very bone's own anchor flag, i.e. the user
-                    # dragging an anchor bone's own pivot directly — so the
-                    # held end gives way (gets pulled back to the bone's max
+                    # contests a static lock on that same point, so the held
+                    # end gives way (gets pulled back to the bone's max
                     # reach) while the other, undragged end stays put.
                     af, bf = not a_held, not b_held
                 dx, dy = b.x - a.x, b.y - a.y
@@ -821,13 +833,13 @@ class Skeleton:
                     mx, my = (a.x + b.x) * 0.5, (a.y + b.y) * 0.5
                     a.set_position(mx - ux * target * 0.5, my - uy * target * 0.5)
                     b.set_position(mx + ux * target * 0.5, my + uy * target * 0.5)
-            self.collide(skip=fixed | anchored)
+            self.collide(skip=fixed)
         self._apply_pins(skip=held)
         if attract and self.obstacles:
             # Once per solve (not per iteration, which would compound it into
             # a hard snap): magnetic floors pull nearby free joints on, then the
             # rest of the rig re-settles around those grounded points.
-            grounded = self.attract(skip=held | fixed | anchored)
+            grounded = self.attract(skip=held | fixed)
             if grounded:
                 self.solve(held | grounded, iterations=8, fixed=fixed, attract=False)
 
@@ -870,9 +882,12 @@ class Skeleton:
             # Resolve colliders now, not at settle(): every pivot is about to
             # be marked fixed below, which would otherwise make settle()'s
             # own collide() a no-op (fixed pivots are always skipped) and
-            # leave the rig clipped inside a floor/wall for good.
-            if self.collide(skip={pivot_id}):
-                self.solve({pivot_id}, iterations=12)
+            # leave the rig clipped inside a floor/wall for good. Pushed out
+            # as one rigid piece (_stiff_collide), not pivot-by-pivot like
+            # collide() — collide() pushing each joint out independently
+            # while the grabbed pivot keeps moving compresses the bones
+            # between them, which "stiff" must never do.
+            self._stiff_collide(pivot_id)
             self._drag_fixed = set(self.pivots)
             self._apply_pins()
         elif mode == "ragdoll":

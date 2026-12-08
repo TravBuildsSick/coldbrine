@@ -16,7 +16,7 @@ from .limb import Limb, Motion
 from .local_frame import local_to_world, mount_frame, world_to_local
 from .pivot import Pivot
 from .rig import Attachment, Rig, apply_attachments, resolve_frame
-from .skeleton import Skeleton
+from .skeleton import DRAG_MODES, Skeleton
 
 __all__ = [
     "Animation",
@@ -41,5 +41,6 @@ __all__ = [
     "Rig",
     "apply_attachments",
     "resolve_frame",
+    "DRAG_MODES",
     "Skeleton",
 ]

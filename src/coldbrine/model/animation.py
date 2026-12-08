@@ -78,6 +78,10 @@ class Animation:
     # Empty frames between two Set frames blend smoothly from one to the
     # next (see blend_pose) instead of holding the earlier pose.
     blend_gaps: bool = True
+    # Set frames that a Solve (or an inserted Motion) baked in, as opposed to
+    # ones the user posed by hand. Both are plain Set frames everywhere else;
+    # only the onion skin cares which is which. See set_pose(solved=...).
+    solved: set[int] = field(default_factory=set)
 
     def is_posed(self, frame: int) -> bool:
         """Legacy name — same as is_set (committed pose data on the frame)."""
@@ -90,12 +94,27 @@ class Animation:
     def get_pose(self, frame: int) -> Pose | None:
         return self.poses.get(frame)
 
-    def set_pose(self, frame: int, pose: Pose) -> None:
+    def set_pose(self, frame: int, pose: Pose, solved: bool = False) -> None:
+        """Commit `pose` on `frame`. `solved` marks it as generated (by Solve
+        or Motion insert) rather than posed by the user."""
         if 0 <= frame < self.frame_count:
             self.poses[frame] = dict(pose)
+            if solved:
+                self.solved.add(frame)
+            else:
+                self.solved.discard(frame)
 
     def clear_pose(self, frame: int) -> None:
         self.poses.pop(frame, None)
+        self.solved.discard(frame)
+
+    def user_frames(self) -> list[int]:
+        """Set frames the user posed themselves (not baked in by a Solve)."""
+        return [f for f in self.posed_frames() if f not in self.solved]
+
+    def solved_frames(self) -> list[int]:
+        """Set frames a Solve (or Motion insert) generated."""
+        return [f for f in self.posed_frames() if f in self.solved]
 
     def clear_range(self, start: int, end: int) -> list[int]:
         """Unset every Set frame in [start, end] (inclusive). Returns the frames cleared."""
@@ -103,6 +122,7 @@ class Animation:
         cleared = [f for f in range(lo, hi + 1) if f in self.poses]
         for f in cleared:
             del self.poses[f]
+            self.solved.discard(f)
         return cleared
 
     def remove_range(self, start: int, end: int) -> None:
@@ -115,6 +135,7 @@ class Animation:
             for f, pose in self.poses.items()
             if not (lo <= f <= hi)
         }
+        self.solved = {(f - n if f > hi else f) for f in self.solved if not (lo <= f <= hi)}
         self.frame_count = max(2, self.frame_count - n)
 
     def posed_frames(self) -> list[int]:
@@ -422,6 +443,6 @@ def insert_motion(
         for pid in limb.pivot_ids:
             if pid in full:
                 merged[pid] = full[pid]
-        animation.set_pose(target_frame, merged)
+        animation.set_pose(target_frame, merged, solved=True)
         written[target_frame] = merged
     return written

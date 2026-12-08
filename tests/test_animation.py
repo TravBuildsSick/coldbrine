@@ -191,3 +191,30 @@ def test_blend_gaps_off_holds_previous_set_frame():
     anim.set_pose(10, raised)
     assert anim.display_pose(5, s) == straight
     assert anim.display_pose(15, s) == raised
+
+
+def test_solved_frames_are_tracked_apart_from_user_keys(tmp_path: Path):
+    s, _parent, _child = _chain()
+    anim = Animation(frame_count=12)
+    pose = capture_pose(s)
+    for f in (0, 8):
+        anim.set_pose(f, pose)
+    for f in (1, 2, 3):
+        anim.set_pose(f, pose, solved=True)
+    assert anim.user_frames() == [0, 8]
+    assert anim.solved_frames() == [1, 2, 3]
+
+    # Re-posing a solved frame by hand makes it the user's own key.
+    anim.set_pose(2, pose)
+    assert anim.user_frames() == [0, 2, 8] and anim.solved_frames() == [1, 3]
+
+    # Survives a save/load round trip.
+    path = tmp_path / "solved.cold"
+    save_project(Project(skeleton=s, animation=anim), path)
+    assert load_project(path).animation.solved == {1, 3}
+
+    # Deleting frames shifts the record along with the poses.
+    anim.remove_range(0, 0)
+    assert anim.solved == {0, 2}
+    anim.clear_pose(0)
+    assert anim.solved == {2}

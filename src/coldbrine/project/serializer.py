@@ -13,7 +13,7 @@ from .project import Backdrop, FrameBorder, Project
 
 _PIVOT_FIELDS = {"x", "y", "id", "pinned_to", "elasticity", "on_bone", "on_bone_t"}
 _BONE_FIELDS = {"id", "name", "start_pivot_id", "end_pivot_id", "length", "rotation",
-                "parent_id", "children", "locked", "anchor"}
+                "parent_id", "children", "locked"}
 _IMAGE_FIELDS = {"path", "id", "name", "x", "y", "rotation", "scale", "scale_x", "scale_y",
                   "z_index", "pivot_ids", "anchors"}
 _GROUP_FIELDS = {"id", "name", "bone_ids", "locked"}
@@ -33,7 +33,7 @@ def _bone_dict(b: Bone) -> dict:
     return {
         "id": b.id, "name": b.name, "start_pivot_id": b.start_pivot_id, "end_pivot_id": b.end_pivot_id,
         "length": b.length, "rotation": b.rotation, "parent_id": b.parent_id,
-        "children": b.children, "locked": b.locked, "anchor": b.anchor,
+        "children": b.children, "locked": b.locked,
     }
 
 
@@ -90,6 +90,7 @@ def _animation_dict(anim: Animation) -> dict:
         },
         "easing": anim.easing.to_dict(),
         "blend_gaps": anim.blend_gaps,
+        "solved": sorted(f for f in anim.solved if f in anim.poses),
     }
 
 
@@ -114,6 +115,7 @@ def _load_animation(raw: dict | None) -> Animation:
         rest_pose=rest,
         easing=EaseCurve.from_dict(raw.get("easing")),
         blend_gaps=bool(raw.get("blend_gaps", True)),
+        solved={int(f) for f in (raw.get("solved") or []) if int(f) in poses},
     )
 
 

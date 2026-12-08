@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QDir, QIdentityProxyModel, QLocale, QModelIndex, QSettings, QSize, Qt
+from PySide6.QtCore import QDir, QIdentityProxyModel, QLocale, QModelIndex, QSettings, QSize, Qt, QTimer
 from PySide6.QtGui import QIcon, QImageReader, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QDialog, QFileSystemModel, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
@@ -140,6 +140,25 @@ class FileBrowser(QDialog):
         self._fs.setNameFilterDisables(False)
         self._proxy = _ThumbnailProxy(self)
         self._proxy.setSourceModel(self._fs)
+        # QFileSystemModel populates a folder's rows in the background, then
+        # re-sorts once more shortly after directoryLoaded fires — a click on
+        # what looks like row N right in that window can land on a different
+        # file once the reorder lands. _navigate blocks clicking until
+        # directoryLoaded fires for that folder (_arm_settle), then this
+        # fixed buffer covers the trailing resort landing a beat later.
+        #
+        # NOT hooked to every later layoutChanged: QFileSystemModel emits
+        # those for reasons that don't reorder anything (icons/dates
+        # resolving in the background), and disabling on each one turned
+        # into a live game of musical chairs — a shift-click's second click
+        # could land in one of those windows and get silently dropped,
+        # leaving only the first-clicked file selected. One quiet buffer
+        # right after the initial load is the actual race; nothing after
+        # that has ever been observed to reorder an already-settled folder.
+        self._settle_timer = QTimer(self)
+        self._settle_timer.setSingleShot(True)
+        self._settle_timer.timeout.connect(self._settle_view)
+        self._fs.directoryLoaded.connect(self._arm_settle)
 
         self._build_ui(title, accept_label or ("Save" if save else "Open"))
         self._apply_hidden(False)
@@ -453,6 +472,14 @@ class FileBrowser(QDialog):
         self.tree.setRootIndex(root)
         self.grid.setRootIndex(root)
         self.tree.clearSelection()
+        self._nav_id = getattr(self, "_nav_id", 0) + 1
+        self._arm_settle()
+        # Hard backstop in case no layoutChanged/directoryLoaded ever arrives
+        # for this path (e.g. an empty folder, or a platform quirk) — tagged
+        # with _nav_id so a stale timer from an older navigation can't
+        # re-enable the view for whichever folder is showing now.
+        nav_id = self._nav_id
+        QTimer.singleShot(3000, lambda: self._nav_id == nav_id and self._settle_view())
         self._rebuild_crumbs()
         self.back_btn.setEnabled(bool(self._back))
         self.fwd_btn.setEnabled(bool(self._forward))
@@ -460,6 +487,24 @@ class FileBrowser(QDialog):
         self.location_label.setText(str(path))
         self._sync_places()
         self._update_preview()
+
+    def _arm_settle(self, *_args) -> None:
+        """Disable clicking and (re)start the settle timer — called once from
+        _navigate (immediately) and once from directoryLoaded (when this
+        folder's initial background listing finishes). The interval between
+        them covers the trailing re-sort landing a beat after
+        directoryLoaded fires."""
+        if not hasattr(self, "grid"):
+            return  # fires from setSourceModel()'s own initial layoutChanged, before _build_ui
+        self.tree.setEnabled(False)
+        self.grid.setEnabled(False)
+        self._settle_timer.start(300)
+
+    def _settle_view(self) -> None:
+        if not hasattr(self, "grid"):
+            return
+        self.tree.setEnabled(True)
+        self.grid.setEnabled(True)
 
     def _go_back(self) -> None:
         if self._back:
@@ -665,12 +710,24 @@ class FileBrowser(QDialog):
 
     # ------------------------------------------------------------ accepting
     def _activated(self, index: QModelIndex) -> None:
+        """Fires on double-click AND on pressing Enter/Return with focus in
+        the tree/grid — not just double-click. `index` is only the one
+        activated item, so blindly setting name_edit to its name and
+        accepting (the old behavior) silently threw away a multi-selection
+        whenever Enter was used instead of the Import button: the button
+        reads whatever _selection_changed already put in name_edit (every
+        selected file), Enter overwrote that with just this one first.
+        """
         path = self._path_at(index)
         if path.is_dir():
             self._navigate(path)
-        else:
-            self.name_edit.setText(path.name)
-            self._accept()
+            return
+        selected = self._selected_files()
+        if self._multi and len(selected) > 1 and path in selected:
+            self._accept()  # keep the whole selection name_edit already has
+            return
+        self.name_edit.setText(path.name)
+        self._accept()
 
     def _typed_paths(self) -> list[Path]:
         text = self.name_edit.text().strip()

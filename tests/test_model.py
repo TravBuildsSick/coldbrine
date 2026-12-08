@@ -210,21 +210,7 @@ def test_roundtrip_images_and_bone_pins(tmp_path: Path):
     loaded.sync_pins()  # on-bone helper resolves without error
 
 
-def test_anchor_bone_ignores_pull_from_elsewhere():
-    s, parent, child = _chain()
-    parent.anchor = True
-    before = {pid: (round(p.x, 6), round(p.y, 6)) for pid, p in s.pivots.items()
-              if pid in (parent.start_pivot_id, parent.end_pivot_id)}
-    lengths = _lengths(s)
-    s.drag_pivot(child.end_pivot_id, 400, 400)
-    s.settle()
-    after = {pid: (round(p.x, 6), round(p.y, 6)) for pid, p in s.pivots.items()
-             if pid in (parent.start_pivot_id, parent.end_pivot_id)}
-    assert after == before
-    assert _lengths(s) == lengths
-
-
-def test_without_anchor_the_joint_does_drift():
+def test_joint_drifts_under_pull_from_elsewhere():
     s, parent, child = _chain()
     s.pivots[parent.end_pivot_id].elasticity = 0.5
     before = (s.pivots[parent.end_pivot_id].x, s.pivots[parent.end_pivot_id].y)
@@ -389,12 +375,10 @@ def test_add_image_dedupes_names():
 
 def test_save_rig_lone_roundtrip(tmp_path: Path):
     s, parent, child = _chain()
-    child.anchor = True
     path = tmp_path / "r.cold"
     assert save_rig(s, path, [parent.id, child.id]) == []
     pivots, bones, images = load_rig(path)
     assert len(bones) == 2 and len(pivots) == 3 and images == []
-    assert any(b.anchor for b in bones)
 
 
 def test_save_rig_embeds_images(tmp_path: Path):

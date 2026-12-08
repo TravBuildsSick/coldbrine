@@ -12,9 +12,11 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QForm
 from .. import theme as theme_mod
 from .animate_mode import AnimateMode
 from .edit_mode import EditMode
+from .drag_mode_palette import DragModePalette
 from .file_browser import (LIMB_FILTERS, RIG_OR_PROJECT_FILTERS, MP4_FILTERS, PNG_FILTERS, PROJECT_FILTERS, RIG_FILTERS, WEBP_FILTERS,
     get_open_path, get_open_paths, get_save_path, safe_filename)
 from .hover_card import HoverCard
+from .layer_tree import LayerTree
 from .mode_toggle import ModeToggle
 from .selection import Selection
 from .timeline import TimelineWidget, format_span, format_time, seconds_to_frame
@@ -23,6 +25,7 @@ from .tools import Tool
 from ..model import (
     Attachment,
     Collider,
+    DRAG_MODES,
     EaseCurve,
     Limb,
     Rig,
@@ -36,7 +39,8 @@ from ..model import (
 from ..project.project import Project
 from ..project.project import Backdrop, FrameBorder
 from ..project.recent import add_recent
-from ..project.settings import get_block_compositing, get_show_frame_border, set_show_frame_border
+from ..project.settings import (get_block_compositing, get_bone_width, get_handle_size, get_pivot_size,
+    get_show_frame_border, get_show_handles, set_show_frame_border, set_show_handles)
 from ..x11 import set_block_compositing
 from ..project.serializer import (clone_rig, load_limb, load_project, load_rig, load_rigs, project_snapshot,
     save_limb, save_project, save_rig, save_rig_file)
@@ -52,8 +56,15 @@ class EditorWindow(QMainWindow):
         self.selection = Selection()
         self.mode = EditMode()
         self.tool = Tool.SELECT
-        # Each entry: (rig id -> Rig snapshot, active rig id). See push_undo.
-        self._undo_stack: list[tuple[dict[str, Rig], str]] = []
+        # Pivot drag behavior for RigCanvas.mouseMoveEvent — one of DRAG_MODES,
+        # shown/changed via drag_mode_palette or cycled with G. Defaults to
+        # "stiff" so a freshly placed rig is free to be pulled from any
+        # pivot instead of anchoring at whichever pivot was placed first.
+        # See Skeleton.drag_pivot.
+        self.drag_mode = "stiff"
+        # Each entry: (rig id -> Rig snapshot, active rig id, colliders,
+        # backdrop, frame border). See push_undo.
+        self._undo_stack: list[tuple[dict[str, Rig], str, list, object, object]] = []
         self._undo_tag: str | None = None
         # Solve start/end marking (see _on_timeline_right_click) and the
         # canvas/UI lock that's active while a pair is pending.
@@ -302,6 +313,7 @@ class EditorWindow(QMainWindow):
         scene_menu.addSeparator()
         self._add_action(scene_menu, "Draw Floor/Wall", lambda: self.set_tool(Tool.WALL))
         self._add_action(scene_menu, "Measure", lambda: self.set_tool(Tool.MEASURE)).setShortcut("M")
+        self._add_action(scene_menu, "Cycle Pivot Drag Mode", self.cycle_drag_mode).setShortcut("G")
 
         select_menu = menubar.addMenu("Select")
         self._add_action(select_menu, "Select All Bones", self.select_all_bones)
@@ -330,8 +342,9 @@ class EditorWindow(QMainWindow):
         self.layers_panel = QWidget()
         left_layout = QVBoxLayout(self.layers_panel)
         left_layout.addWidget(self._section_label("LAYERS"))
-        self.tree = QTreeWidget()
+        self.tree = LayerTree()
         self.tree.setHeaderHidden(True)
+        self.tree.images_reordered.connect(self._on_images_reordered)
         self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tree.itemSelectionChanged.connect(self._tree_selected)
         left_layout.addWidget(self.tree, 1)
@@ -339,6 +352,10 @@ class EditorWindow(QMainWindow):
 
         self.canvas = RigCanvas(self)
         self.canvas.show_frame_border = get_show_frame_border()
+        self.canvas.bone_width = get_bone_width()
+        self.canvas.pivot_size = get_pivot_size()
+        self.canvas.handle_size = get_handle_size()
+        self.canvas.show_handles = get_show_handles()
         self.canvas.pivot_right_clicked.connect(self._on_canvas_pivot_right_click)
         self.canvas.hovered_changed.connect(self._on_canvas_hovered)
         splitter.addWidget(self.canvas)
@@ -346,7 +363,14 @@ class EditorWindow(QMainWindow):
         self.tool_palette = ToolPalette(self.canvas)
         self.tool_palette.tool_chosen.connect(self.set_tool)
         self.tool_palette.set_active(self.tool)
+        self.tool_palette.handles_btn.setChecked(self.canvas.show_handles)
+        self.tool_palette.handles_toggled.connect(self._toggle_handles)
         self.tool_palette.reposition()
+
+        self.drag_mode_palette = DragModePalette(self.canvas)
+        self.drag_mode_palette.mode_chosen.connect(self.set_drag_mode)
+        self.drag_mode_palette.set_active(self.drag_mode)
+        self.drag_mode_palette.reposition(self.tool_palette.y() + self.tool_palette.height() + 8)
 
         self.hover_card = HoverCard(self.canvas)
 
@@ -403,8 +427,6 @@ class EditorWindow(QMainWindow):
         self.length_spin = self._spin(1, 10000, 1)
         self.lock_check = QCheckBox("")
         self.lock_check.setToolTip("Lock length — drag stays rigid, pivots on its joints")
-        self.anchor_check = QCheckBox("")
-        self.anchor_check.setToolTip("Anchor — ignores pulls from other bones")
         self.group_label = QLabel("")
         self.group_lock_check = QCheckBox("Fuse group")
         self.group_lock_check.setToolTip("Fuse group — its bones move as one, like a single locked bone")
@@ -471,7 +493,7 @@ class EditorWindow(QMainWindow):
         self.insert_motion_btn.clicked.connect(self._insert_motion_dialog)
         self.capture_motion_btn = QPushButton("Capture Motion…")
         self.capture_motion_btn.clicked.connect(self._capture_motion_dialog)
-        self._bone_rows = (self.name_edit, self.length_spin, self.lock_check, self.anchor_check, self.rot_spin)
+        self._bone_rows = (self.name_edit, self.length_spin, self.lock_check, self.rot_spin)
         self._group_rows = (self.group_label, self.group_lock_check)
         self._limb_rows = (self.limb_label, self.motion_combo, self.insert_motion_btn, self.capture_motion_btn)
         self._pivot_rows = (self.px_spin, self.py_spin, self.elasticity_spin, self.pin_label, self.slide_spin,
@@ -483,7 +505,6 @@ class EditorWindow(QMainWindow):
         form.addRow("Name", self.name_edit)
         form.addRow("Length", self.length_spin)
         form.addRow("Rigid", self.lock_check)
-        form.addRow("Anchor", self.anchor_check)
         form.addRow("Folder", self.group_label)
         form.addRow(self.group_lock_check)
         form.addRow("Limb", self.limb_label)
@@ -512,7 +533,7 @@ class EditorWindow(QMainWindow):
         form.addRow(self.lower_btn)
         form.addRow("Magnet", self.magnet_spin)
         apply_btn = QPushButton("Apply")
-        apply_btn.clicked.connect(self.apply_inspector)
+        apply_btn.clicked.connect(lambda: self.apply_inspector())
         form.addRow(apply_btn)
         right_layout.addWidget(self.inspector)
 
@@ -582,6 +603,7 @@ class EditorWindow(QMainWindow):
         self.timeline.frames_remove_requested.connect(self._remove_frame_range)
         self.timeline.onion_skin_toggled.connect(self._onion_skin_toggled)
         self.timeline.onion_range_changed.connect(self._onion_range_changed)
+        self.timeline.onion_mode_changed.connect(self._onion_mode_changed)
         self.timeline.ease_mode_toggled.connect(self._ease_mode_toggled)
         self.timeline.ease_markers_changed.connect(self._ease_markers_changed)
         layout.addWidget(self.timeline)
@@ -589,11 +611,10 @@ class EditorWindow(QMainWindow):
         self._play_timer = None
 
 
-        self.name_edit.editingFinished.connect(self.apply_inspector)
-        self.rot_spin.valueChanged.connect(self._inspector_changed)
-        self.length_spin.valueChanged.connect(self._inspector_changed)
-        self.lock_check.toggled.connect(self._inspector_changed)
-        self.anchor_check.toggled.connect(self._inspector_changed)
+        self.name_edit.editingFinished.connect(lambda: self.apply_inspector(changed="name"))
+        self.rot_spin.valueChanged.connect(lambda *_: self._inspector_changed(changed="rotation"))
+        self.length_spin.valueChanged.connect(lambda *_: self._inspector_changed(changed="length"))
+        self.lock_check.toggled.connect(lambda *_: self._inspector_changed(changed="lock"))
         self.px_spin.valueChanged.connect(self._apply_pivot_inspector)
         self.py_spin.valueChanged.connect(self._apply_pivot_inspector)
         self.elasticity_spin.valueChanged.connect(self._apply_pivot_inspector)
@@ -686,12 +707,21 @@ class EditorWindow(QMainWindow):
         self.tool_palette.set_active(tool)
         self.statusBar().showMessage(f"{self.mode.name} mode · {tool.value.title()} tool")
 
+    def set_drag_mode(self, mode_id: str) -> None:
+        self.drag_mode = mode_id
+        self.drag_mode_palette.set_active(mode_id)
+        self.statusBar().showMessage(f"Pivot drag mode: {dict(DRAG_MODES)[mode_id]}")
+
+    def cycle_drag_mode(self) -> None:
+        ids = [mode_id for mode_id, _label in DRAG_MODES]
+        self.set_drag_mode(ids[(ids.index(self.drag_mode) + 1) % len(ids)])
+
     def push_undo(self, coalesce: str | None = None) -> None:
         """Snapshot every rig, not just the active one — Fuse removes a whole
         rig, and restoring only the host's skeleton could never bring it
-        back. Skeletons and attachments are deep-copied; animations are kept
-        by reference, same as before multi-rig (pose data was never part of
-        undo), which also keeps a snapshot cheap enough to take per drag.
+        back. Skeletons, attachments and animations (poses, fps, easing,
+        frame_count) are all deep-copied, so Undo can revert a Solve bake or
+        any other change to keyframe data, not just the live pose.
         """
         if coalesce is not None and coalesce == getattr(self, "_undo_tag", None) and self._undo_stack:
             return
@@ -700,13 +730,15 @@ class EditorWindow(QMainWindow):
         # is carried into the snapshot as-is instead of silently defaulted.
         rigs = {
             rid: dataclasses.replace(r, skeleton=copy.deepcopy(r.skeleton),
-                                     attached_to=copy.deepcopy(r.attached_to))
+                                     attached_to=copy.deepcopy(r.attached_to),
+                                     animation=copy.deepcopy(r.animation))
             for rid, r in self.project.rigs.items()
         }
-        # Floors/walls and the backdrop are scene-level, so they're snapshotted
-        # alongside the rigs.
+        # Floors/walls, the backdrop and the frame border are scene-level, so
+        # they're snapshotted alongside the rigs.
         self._undo_stack.append((rigs, self.project.active_rig_id,
-                                 copy.deepcopy(self.project.colliders), copy.deepcopy(self.project.backdrop)))
+                                 copy.deepcopy(self.project.colliders), copy.deepcopy(self.project.backdrop),
+                                 copy.deepcopy(self.project.frame)))
         del self._undo_stack[:-50]
         self._update_undo_action()
 
@@ -716,14 +748,19 @@ class EditorWindow(QMainWindow):
     def undo(self) -> None:
         if not self._undo_stack:
             return
-        rigs, active, colliders, backdrop = self._undo_stack.pop()
+        rigs, active, colliders, backdrop, frame = self._undo_stack.pop()
         self.project.rigs, self.project.active_rig_id = rigs, active
         self.project.colliders[:] = colliders  # same list object every skeleton points at
         self.project.backdrop = backdrop
+        self.project.frame = frame
         self.project.sync_obstacles()
         self._sync_backdrop_action()
         self.selection.clear()
         self._refresh_all()
+        if self.mode.name == "Animate":
+            self._anim_frame = min(self._anim_frame, self.project.animation.frame_count - 1)
+            self._apply_anim_frame(self._anim_frame)
+        self._refresh_timeline()
         self._update_undo_action()
         self.statusBar().showMessage("Undo")
 
@@ -966,6 +1003,10 @@ class EditorWindow(QMainWindow):
         # construction (see renderer.py) rather than re-read live, so a
         # rebuild is the simplest way to pick up the new palette.
         self.canvas.rebuild()
+
+    def _toggle_handles(self, show: bool) -> None:
+        set_show_handles(show)
+        self.canvas.set_handles_visible(show)
 
     def _toggle_frame_border(self) -> None:
         show = self.frame_border_view_action.isChecked()
@@ -1546,8 +1587,19 @@ class EditorWindow(QMainWindow):
         if not image:
             return
         self.push_undo(coalesce=f"z:{image.id}")
-        image.z_index += direction
+        if self.project.move_image(image.id, direction):
+            self.canvas.rebuild()
+            self._refresh_tree()
+            self._sync_tree_selection()
+
+    def _on_images_reordered(self, front_to_back: list) -> None:
+        """A drag in the Layers panel: the Images rows, top (nearest the viewer) first."""
+        self.push_undo()
+        self.project.restack_images(front_to_back)
         self.canvas.rebuild()
+        self._refresh_tree()
+        self._sync_tree_selection()
+        self.statusBar().showMessage("Layer order changed")
 
     def _selected_collider(self) -> Collider | None:
         cid = self.selection.collider_id
@@ -1744,7 +1796,14 @@ class EditorWindow(QMainWindow):
         elif pivot_ids:
             self.select_pivots(dict.fromkeys(pivot_ids))
         elif image_ids:
-            self.select_image(image_ids[-1])
+            owner = next((r for r in self.project.rigs.values() if image_ids[-1] in r.skeleton.images), None)
+            if owner is not None and owner.id != self.project.active_rig_id:
+                # The panel lists every visible rig's images; editing one means
+                # making its rig the active one (deferred: it rebuilds this tree).
+                wanted = image_ids[-1]
+                QTimer.singleShot(0, lambda: (self.set_active_rig(owner.id), self.select_image(wanted)))
+            else:
+                self.select_image(image_ids[-1])
         elif group_ids:
             group = self.project.skeleton.groups.get(group_ids[-1])
             if group and group.bone_ids:
@@ -1962,14 +2021,13 @@ class EditorWindow(QMainWindow):
             self.merge_combo.setEnabled(bool(others) and self.mode.allows_structure_changes)
             self.merge_btn.setEnabled(bool(others) and self.mode.allows_structure_changes)
         if bone:
-            blocked = (self.name_edit, self.rot_spin, self.length_spin, self.lock_check, self.anchor_check)
+            blocked = (self.name_edit, self.rot_spin, self.length_spin, self.lock_check)
             for w in blocked:
                 w.blockSignals(True)
             self.name_edit.setText(bone.name)
             self.rot_spin.setValue(bone.rotation)
             self.length_spin.setValue(bone.length)
             self.lock_check.setChecked(bone.locked)
-            self.anchor_check.setChecked(bone.anchor)
             for w in blocked:
                 w.blockSignals(False)
             self.length_spin.setEnabled(enabled and not skeleton.is_effectively_locked(bone.id))
@@ -1999,10 +2057,17 @@ class EditorWindow(QMainWindow):
                 self.insert_motion_btn.setEnabled(bool(limb.motions) and not self._posing_locked)
                 self.capture_motion_btn.setEnabled(not self._posing_locked)
 
-    def _inspector_changed(self, *_args) -> None:
-        self.apply_inspector()
+    def _inspector_changed(self, *_args, changed: str | None = None) -> None:
+        self.apply_inspector(changed=changed)
 
-    def apply_inspector(self) -> None:
+    def apply_inspector(self, changed: str | None = None) -> None:
+        """`changed` names the one control the user actually edited ("lock",
+        "rotation", "length", "name", or None for the Apply
+        button). Only that field is copied onto the rest of a multi-bone
+        selection — the primary bone always gets every field applied, same
+        as a single-bone edit always did, but e.g. changing Rotation must
+        not also stamp the Lock checkbox (which just reflects the
+        primary bone's own state) onto every other selected bone."""
         if not self.selection.bone_id:
             return
         structure = self.mode.allows_structure_changes
@@ -2016,12 +2081,12 @@ class EditorWindow(QMainWindow):
         self.push_undo(coalesce=f"bone:{sorted(self.selection.bone_ids)}")
         if structure:
             locked = self.lock_check.isChecked()
-            anchored = self.anchor_check.isChecked()
             for bid in self.selection.bone_ids:
                 other = skeleton.bones.get(bid)
-                if other:
+                if not other:
+                    continue
+                if bid == bone.id or changed == "lock":
                     other.locked = locked
-                    other.anchor = anchored
             bone.name = self.name_edit.text().strip() or bone.name
         # Rotation is a pose change — allowed in both Edit and Animate.
         new_rotation = self.rot_spin.value()
@@ -2051,13 +2116,31 @@ class EditorWindow(QMainWindow):
         self.tree.clear()
         skeleton = self.project.skeleton
 
+        # The Images group leads: it is the stacking order, nearest the viewer
+        # first. Every visible rig's images share one stack on the canvas, so
+        # they share one list here.
+        stack = [(rig, img) for rig, img in reversed(self.project.image_stack()) if rig.active]
+        if stack:
+            images_group = self._layer_group("Images")
+            images_group.setText(0, "Images  (front → back)")
+            images_group.setToolTip(0, "Top of the list is closest to the viewer.\nDrag a layer up or down to restack it.")
+            images_group.setData(0, Qt.UserRole, ("layer-group", "Images"))
+            multi = sum(1 for r in self.project.rigs.values() if r.active) > 1
+            for rig, img in stack:
+                tag = "attached" if img.bound else "free"
+                label = f"{img.name}  ({tag}{', ' + rig.skeleton.name if multi else ''})"
+                item = QTreeWidgetItem([label])
+                item.setData(0, Qt.UserRole, ("image", img.id))
+                item.setFlags((item.flags() | Qt.ItemIsDragEnabled) & ~Qt.ItemIsDropEnabled)
+                images_group.addChild(item)
+
         bones_group = self._layer_group("Bones")
 
         def add(parent_item, bone):
             folder = QTreeWidgetItem([bone.name])
             folder.setData(0, Qt.UserRole, ("bone", bone.id))
             (parent_item.addChild(folder) if parent_item else bones_group.addChild(folder))
-            tags = ("  (rigid)" if skeleton.is_effectively_locked(bone.id) else "") + ("  (anchor)" if bone.anchor else "")
+            tags = ("  (rigid)" if skeleton.is_effectively_locked(bone.id) else "")
             line = QTreeWidgetItem(["— bone" + tags])
             line.setData(0, Qt.UserRole, ("bone", bone.id))
             line.setFlags(line.flags() & ~Qt.ItemIsSelectable)
@@ -2080,14 +2163,6 @@ class EditorWindow(QMainWindow):
                 item.setData(0, Qt.UserRole, ("group", group.id))
                 groups_group.addChild(item)
 
-        if skeleton.images:
-            # Top-to-bottom by z_index (highest drawn first) — the same
-            # stacking order Bring Forward/Send Back (_restack_image) edits.
-            images_group = self._layer_group("Images")
-            for img in sorted(skeleton.images.values(), key=lambda i: -i.z_index):
-                item = QTreeWidgetItem([img.name + ("  (attached)" if img.bound else "  (free)")])
-                item.setData(0, Qt.UserRole, ("image", img.id))
-                images_group.addChild(item)
         self.tree.blockSignals(False)
 
     def _refresh_all(self) -> None:
@@ -2444,10 +2519,13 @@ class EditorWindow(QMainWindow):
         self._refresh_timeline()
 
     def _onion_skin_toggled(self, enabled: bool) -> None:
-        self.canvas.set_onion_skin(enabled, self.timeline.onion_spin.value())
+        self.canvas.set_onion_skin(enabled, self.timeline.onion_spin.value(), self.timeline.onion_mode_box.currentData())
 
     def _onion_range_changed(self, value: int) -> None:
         self.canvas.set_onion_skin(self.timeline.onion_btn.isChecked(), value)
+
+    def _onion_mode_changed(self, mode: str) -> None:
+        self.canvas.set_onion_skin(self.timeline.onion_btn.isChecked(), mode=mode)
 
     def _active_easing_curve(self) -> EaseCurve:
         """Whichever curve the timeline is currently showing/editing."""
@@ -2727,7 +2805,9 @@ class EditorWindow(QMainWindow):
                 continue
             filled = solve_segment(rig.skeleton, pose_a, pose_b, a, b, easing=easing)
             for f, pose in filled.items():
-                ra.set_pose(f, pose)
+                # The two ends are the user's own keys; only what Solve
+                # generated between them counts as solved.
+                ra.set_pose(f, pose, solved=a < f < b)
         self._anim_frame = b
         self._apply_anim_frame(b)
         self._refresh_timeline()

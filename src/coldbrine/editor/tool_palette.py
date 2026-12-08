@@ -12,6 +12,7 @@ class ToolPalette(QWidget):
     """Small floating box of structure tools, docked over the canvas top-left corner."""
 
     tool_chosen = Signal(Tool)
+    handles_toggled = Signal(bool)
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
@@ -26,6 +27,12 @@ class ToolPalette(QWidget):
             btn.clicked.connect(lambda _checked, t=tool: self._choose(t))
             layout.addWidget(btn)
             self._buttons[tool] = btn
+        self.handles_btn = QPushButton("Handles")
+        self.handles_btn.setCheckable(True)
+        self.handles_btn.setToolTip("Show or hide the transform (length) handles on bones")
+        self.handles_btn.toggled.connect(self.handles_toggled)
+        layout.addSpacing(6)
+        layout.addWidget(self.handles_btn)
         self.adjustSize()
         self._apply_theme_colors()
         theme_mod.theme_manager.theme_changed.connect(self._apply_theme_colors)

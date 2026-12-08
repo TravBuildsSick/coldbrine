@@ -60,3 +60,38 @@ def test_colliders_and_backdrop_roundtrip(tmp_path: Path):
     b = loaded.backdrop
     assert (b.x, b.y, b.scale, b.export) == (5, 6, 2.0, False)
     assert Path(b.path).read_bytes() == b"not really a png"
+
+
+def _two_image_project():
+    a, b = Skeleton(name="A"), Skeleton(name="B")
+    p = Project(rigs=[Rig(skeleton=a), Rig(skeleton=b)])
+    imgs = [a.add_image("a1.png"), a.add_image("a2.png"), b.add_image("b1.png")]
+    return p, imgs
+
+
+def test_image_stack_is_one_order_across_rigs_and_ties_are_stable():
+    p, (a1, a2, b1) = _two_image_project()
+    b1.z_index = a1.z_index  # a tie between rigs
+    assert [i.name for _r, i in p.image_stack()] == ["a1.png", "b1.png", "a2.png"]
+
+
+def test_restack_images_renumbers_uniquely_and_keeps_hidden_rig_slots():
+    p, (a1, a2, b1) = _two_image_project()
+    hidden = list(p.rigs.values())[1]
+    hidden.active = False
+    p.restack_images([a1.id, a2.id])            # front first: a1 now in front of a2
+    assert [i.name for _r, i in p.image_stack()].index("a1.png") > [i.name for _r, i in p.image_stack()].index("a2.png")
+    assert b1.z_index == [i for _r, i in p.image_stack()].index(b1)  # hidden image kept its slot
+    assert sorted(i.z_index for _r, i in p.image_stack()) == [0, 1, 2]
+    assert len({i.z_index for _r, i in p.image_stack()}) == 3
+
+
+def test_move_image_steps_toward_and_away_from_viewer():
+    p, (a1, a2, b1) = _two_image_project()
+    b1.z_index = 3                              # back→front: a1, a2, b1
+    assert p.move_image(a1.id, 1)               # forward past a2
+    assert [i.name for _r, i in p.image_stack()] == ["a2.png", "a1.png", "b1.png"]
+    assert p.move_image(a1.id, 1)               # forward past b1 (other rig)
+    assert [i.name for _r, i in p.image_stack()] == ["a2.png", "b1.png", "a1.png"]
+    assert not p.move_image(a1.id, 1)           # already frontmost
+    assert not p.move_image(a2.id, -1)          # already backmost

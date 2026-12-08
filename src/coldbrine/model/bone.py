@@ -15,7 +15,6 @@ class Bone:
     parent_id: str | None = None
     children: list[str] = field(default_factory=list)
     locked: bool = False
-    anchor: bool = False
 
     @classmethod
     def from_points(cls, name: str, start: Pivot, end: Pivot) -> "Bone":

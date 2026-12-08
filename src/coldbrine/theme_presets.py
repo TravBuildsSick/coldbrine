@@ -41,7 +41,6 @@ class Theme:
     acid: str     # "Set" timeline cells
     gel: str      # length handles, primary action
     sheen: str    # hover / secondary highlight
-    anchor: str   # anchor bones — the one deliberately warm/muted note
 
     # Text
     text: str
@@ -69,7 +68,7 @@ THEMES: dict[str, Theme] = {
         name="Midnight Orchard",
         abyss="#130717", canvas="#1D0D25", raised="#271035", hairline="#311145", panel="#3B1256",
         bone="#AE9AB9", smoke="#876B97",
-        ion="#26E286", plasma="#A21E9F", acid="#5EEA6A", gel="#CB82C5", sheen="#97F0B6", anchor="#40671E",
+        ion="#26E286", plasma="#A21E9F", acid="#5EEA6A", gel="#CB82C5", sheen="#97F0B6",
         text="#F1E6EC", text_muted="#AE9AB9",
         # Bumped from ChatGPT-review-flagged #613E76 (1.75:1 against panel,
         # below any usable contrast floor) to #8F60AB (3.15:1) — same hue and
@@ -84,7 +83,7 @@ THEMES: dict[str, Theme] = {
         name="Abyssal Tide",
         abyss="#050E16", canvas="#0A1923", raised="#102A35", hairline="#24404A", panel="#153844",
         bone="#83B8BD", smoke="#496A73",
-        ion="#43E0D0", plasma="#FF5EAD", acid="#F4B942", gel="#7DFF8B", sheen="#91D6FF", anchor="#D48A65",
+        ion="#43E0D0", plasma="#FF5EAD", acid="#F4B942", gel="#7DFF8B", sheen="#91D6FF",
         text="#E6E3D9", text_muted="#9AB2B8",
         text_disabled="#64838D",  # bumped from #536D75 (2.27:1 vs panel) to 3.08:1
     ),
@@ -93,7 +92,7 @@ THEMES: dict[str, Theme] = {
         name="Stormglass",
         abyss="#0B0C18", canvas="#121729", raised="#1B2239", hairline="#35405B", panel="#252D48",
         bone="#A2B4CC", smoke="#5B6885",
-        ion="#5CE1E6", plasma="#B77AFF", acid="#E8C56B", gel="#74F2B0", sheen="#B7C7FF", anchor="#D59A78",
+        ion="#5CE1E6", plasma="#B77AFF", acid="#E8C56B", gel="#74F2B0", sheen="#B7C7FF",
         text="#E8E7EE", text_muted="#A4ABC3",
         text_disabled="#6D7794",  # bumped from #626B86 (2.27:1 vs panel) to 3.05:1
     ),
@@ -102,7 +101,7 @@ THEMES: dict[str, Theme] = {
         name="Brackish Ember",
         abyss="#0A1112", canvas="#101D1C", raised="#1C302D", hairline="#3A4D45", panel="#29423C",
         bone="#A6C1B4", smoke="#5D7970",
-        ion="#62E6B7", plasma="#E16A9A", acid="#D9B65B", gel="#A9F06D", sheen="#A4D8D0", anchor="#D47C52",
+        ion="#62E6B7", plasma="#E16A9A", acid="#D9B65B", gel="#A9F06D", sheen="#A4D8D0",
         text="#E7E1D2", text_muted="#A6BDB4",
         text_disabled="#6E8E83",  # bumped from #617D73 (2.42:1 vs panel) to 3.02:1
     ),

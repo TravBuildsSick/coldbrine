@@ -14,12 +14,14 @@ from __future__ import annotations
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton, QVBoxLayout,
+    QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton, QVBoxLayout,
 )
 
 from .. import theme as theme_mod
-from ..project.settings import (get_block_compositing, get_gpu_canvas, get_theme_id, get_zoom_to_focus,
-    set_block_compositing, set_gpu_canvas, set_theme_id, set_zoom_to_focus)
+from ..project.settings import (BONE_WIDTH_PRESETS, DEFAULT_BONE_WIDTH, DEFAULT_HANDLE_SIZE, DEFAULT_PIVOT_SIZE,
+    HANDLE_SIZE_PRESETS, PIVOT_SIZE_PRESETS, get_handle_size, set_handle_size,
+    get_block_compositing, get_bone_width, get_gpu_canvas, get_pivot_size, get_theme_id, get_zoom_to_focus,
+    set_block_compositing, set_bone_width, set_gpu_canvas, set_pivot_size, set_theme_id, set_zoom_to_focus)
 from ..theme_presets import DEFAULT_THEME_ID, THEMES, Theme
 
 _SWATCH_SIZE = QSize(96, 28)
@@ -71,6 +73,38 @@ class SettingsDialog(QDialog):
         self.zoom_to_focus.setChecked(get_zoom_to_focus())
         self.zoom_to_focus.toggled.connect(set_zoom_to_focus)
         root.addWidget(self.zoom_to_focus)
+        self.bone_width = QComboBox()
+        for label, width in BONE_WIDTH_PRESETS:
+            self.bone_width.addItem(f"{label} ({width:g})", width)
+        self.bone_width.setToolTip(
+            "How thick bones are drawn. Bones are always see-through over artwork.\n"
+            "Thick/Heavy suit 1200px-class PNGs; Hairline/Fine suit small sprites."
+        )
+        self.bone_width.setCurrentIndex(max(0, self.bone_width.findData(get_bone_width())))
+        self.bone_width.currentIndexChanged.connect(self._set_bone_width)
+        bone_row = QFormLayout()
+        bone_row.addRow("Bone thickness", self.bone_width)
+        self.pivot_size = QComboBox()
+        for label, radius in PIVOT_SIZE_PRESETS:
+            self.pivot_size.addItem(f"{label} ({radius:g})", radius)
+        self.pivot_size.setToolTip(
+            "How big pivot dots are drawn. Pin/Tiny keep them out of the way on\n"
+            "small sprites or crowded rigs; clicking a pivot still has a generous hit area."
+        )
+        self.pivot_size.setCurrentIndex(max(0, self.pivot_size.findData(get_pivot_size())))
+        self.pivot_size.currentIndexChanged.connect(self._set_pivot_size)
+        bone_row.addRow("Pivot size", self.pivot_size)
+        self.handle_size = QComboBox()
+        for label, radius in HANDLE_SIZE_PRESETS:
+            self.handle_size.addItem(f"{label} ({radius:g})", radius)
+        self.handle_size.setToolTip(
+            "How big the transform (length) handles past each bone tip are drawn.\n"
+            "The grab area grows with them. Toggle them on/off from the tool palette."
+        )
+        self.handle_size.setCurrentIndex(max(0, self.handle_size.findData(get_handle_size())))
+        self.handle_size.currentIndexChanged.connect(self._set_handle_size)
+        bone_row.addRow("Handle size", self.handle_size)
+        root.addLayout(bone_row)
         self.gpu_canvas = QCheckBox("GPU-accelerated canvas (OpenGL)")
         self.gpu_canvas.setToolTip(
             "Draw the canvas on the graphics card. Much smoother on most systems;\n"
@@ -105,12 +139,42 @@ class SettingsDialog(QDialog):
 
     def _restore_default(self) -> None:
         self.zoom_to_focus.setChecked(False)
+        self.bone_width.setCurrentIndex(self.bone_width.findData(DEFAULT_BONE_WIDTH))
+        self.pivot_size.setCurrentIndex(self.pivot_size.findData(DEFAULT_PIVOT_SIZE))
+        self.handle_size.setCurrentIndex(self.handle_size.findData(DEFAULT_HANDLE_SIZE))
         self.gpu_canvas.setChecked(True)
         self.block_compositing.setChecked(True)
         if DEFAULT_THEME_ID in self._ids:
             self.theme_list.setCurrentRow(self._ids.index(DEFAULT_THEME_ID))
         else:
             self._apply(DEFAULT_THEME_ID)
+
+    def _set_bone_width(self, index: int) -> None:
+        width = self.bone_width.itemData(index)
+        if width is None:
+            return
+        set_bone_width(width)
+        canvas = getattr(self.parent(), "canvas", None)
+        if canvas is not None:
+            canvas.set_bone_width(width)
+
+    def _set_pivot_size(self, index: int) -> None:
+        radius = self.pivot_size.itemData(index)
+        if radius is None:
+            return
+        set_pivot_size(radius)
+        canvas = getattr(self.parent(), "canvas", None)
+        if canvas is not None:
+            canvas.set_pivot_size(radius)
+
+    def _set_handle_size(self, index: int) -> None:
+        radius = self.handle_size.itemData(index)
+        if radius is None:
+            return
+        set_handle_size(radius)
+        canvas = getattr(self.parent(), "canvas", None)
+        if canvas is not None:
+            canvas.set_handle_size(radius)
 
     def _set_gpu_canvas(self, enabled: bool) -> None:
         set_gpu_canvas(enabled)
