@@ -1,58 +1,101 @@
-# Coldbrine
+<!-- Coldbrine README -->
 
 <p align="center">
-  <img src="assets/branding/coldbrine-mark.svg" alt="Coldbrine logo" width="160">
+  <img src="assets/branding/coldbrine-social-preview.svg" alt="Coldbrine — 2D skeletal rigging and animation" width="100%">
 </p>
 
-**A Python-first 2D skeletal rigging and animation editor.**
+<h1 align="center">Coldbrine</h1>
 
-Coldbrine is a desktop tool for building reusable 2D character rigs, posing them, and creating animations from those rigs. Its workflow is built around editable skeletons, elastic joints, reusable rig components, and a shared project timeline.
+<p align="center">
+  <strong>Build reusable rigs. Pose characters. Bring motion to life.</strong>
+  <br>
+  A Python-first 2D skeletal rigging and animation editor.
+</p>
 
-> **Status:** Early development (0.1.0). The editor, rigging workflow, animation timeline, and export paths are under active development. Some advanced animation systems are intentionally not implemented yet.
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-75c9e8?style=for-the-badge&labelColor=17283a" alt="MIT License"></a>
+  <img src="https://img.shields.io/badge/python-3.12%2B-75c9e8?style=for-the-badge&logo=python&logoColor=white&labelColor=17283a" alt="Python 3.12+">
+  <img src="https://img.shields.io/badge/status-early%20development-ff956e?style=for-the-badge&labelColor=17283a" alt="Early development">
+</p>
 
-## What you can do
+<p align="center">
+  <a href="#features">Features</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#project-layout">Project layout</a> ·
+  <a href="#roadmap-and-current-limitations">Limitations</a>
+</p>
 
-### Build and edit rigs
+---
 
-- Create skeletons from bones and pivots. Bones keep fixed lengths while joints provide configurable elastic give; bones can be made rigid.
-- Organize bones into named groups. Fuse a group to move its members as one rigid unit.
-- Pin pivots together or constrain a pivot to slide along another bone.
-- Select, duplicate, mirror, and rearrange parts of a rig.
-- Attach transparent PNG artwork to two or more pivots so image layers follow the skeleton.
-- Work with multiple rigs in one project, including duplicated rigs and rigs imported from other project or rig files.
+## About
 
-### Reuse rig components
+Coldbrine is an open-source desktop application for building 2D character rigs and animating them. Instead of drawing every frame by hand, you build a reusable skeleton, attach artwork, pose the rig, and create motion on a shared timeline.
 
-- Save and import complete rigs, selected bone structures, and reusable limbs.
-- Imported components receive fresh IDs, so the same source can be added more than once.
-- Limbs can carry recorded motions in their own local coordinate frame, allowing a motion to be replayed after the limb is mounted elsewhere.
+The project is in **early development (0.1.0)**. The core rigging workflow, animation timeline, and export paths are actively evolving.
 
-### Animate
+## Features
 
-- Switch between **Edit** and **Animate** modes. Structural changes happen in Edit mode; Animate mode is for posing.
-- Use one project-wide timeline shared by all rigs.
-- Set poses on any frame, then use **Solve** to fill the frames between two explicitly selected poses.
-- Blend empty gaps between set poses, adjust playback/export FPS, and use onion skinning while posing.
-- Copy and paste individual frames or ranges across the visible rigs.
+<table>
+  <tr>
+    <td width="50%">
+      <h3>⚙️ Skeletal rigging</h3>
+      Build skeletons from bones and pivots. Configure elastic joint give, create rigid bones, and organize structures into named groups.
+    </td>
+    <td width="50%">
+      <h3>🧩 Reusable components</h3>
+      Save and import complete rigs, selected bone structures, and limbs. Imported components receive fresh IDs so they can be reused safely.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <h3>🎞️ Character animation</h3>
+      Pose rigs on a shared project timeline. Set key poses, use Solve to fill motion between selected poses, and blend empty gaps.
+    </td>
+    <td width="50%">
+      <h3>👁️ Animation tools</h3>
+      Use onion skinning, adjust playback and export FPS, and copy or paste individual frames and ranges across visible rigs.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <h3>🖼️ Artwork attachments</h3>
+      Attach transparent PNG artwork to multiple pivots so image layers follow the skeleton. Rigging controls stay out of exported output.
+    </td>
+    <td width="50%">
+      <h3>📦 Portable projects</h3>
+      Store projects, rigs, limbs, and attached images in the ZIP-based <code>.cold</code> format, with atomic saves to help protect your work.
+    </td>
+  </tr>
+</table>
 
-### Render and export
+## How it works
 
-- Export animated WebP with transparency.
-- Export MP4 with a solid background.
-- Only attached image layers appear in the output. Bones, pivots, handles, and other rigging controls remain editor-only.
+1. **Build a rig** — create bones and pivots, then organize and constrain the skeleton.
+2. **Attach artwork** — connect transparent image layers to the rig so they follow its structure.
+3. **Create poses** — switch to Animate mode and set poses on the project timeline.
+4. **Shape the motion** — use Solve, blending, and onion skinning to develop the movement.
+5. **Export** — render an animated WebP with transparency or an MP4 with a solid background.
 
-### Keep projects portable
+A project can contain multiple rigs, all working against the same project-wide timeline.
 
-Projects, rigs, and limbs use the `.cold` file format: a ZIP-based package containing structured project data and any attached images. Saves are written atomically to help protect against interrupted writes.
+## Export
+
+| Format | Background |
+|---|---|
+| Animated WebP | Transparency supported |
+| MP4 | Solid background |
+
+Only attached image layers appear in exported animations. Bones, pivots, handles, and other rigging controls are editor-only.
 
 ## Quick start
 
-Coldbrine requires **Python 3.12 or newer**.
+**Requirements:** Python 3.12 or newer.
 
 The recommended setup uses [uv](https://docs.astral.sh/uv/):
 
 ```bash
-git clone git@github.com:TravBuildsSick/coldbrine.git
+git clone https://github.com/TravBuildsSick/coldbrine.git
 cd coldbrine
 uv sync
 uv run coldbrine
@@ -64,7 +107,7 @@ You can also launch the package from an environment where its dependencies are i
 python -m coldbrine
 ```
 
-Run the model-layer test suite with:
+Run the model-layer test suite:
 
 ```bash
 uv run pytest
@@ -79,23 +122,30 @@ src/coldbrine/
 ├── project/     # Project state, settings, and serialization
 └── viewport/    # Canvas and rendering
 tests/           # Automated tests
+assets/branding/ # Coldbrine logo and repository artwork
 ```
 
-## Current limitations
+## Roadmap and current limitations
 
-Coldbrine is actively evolving. The following are **not implemented yet**:
+Coldbrine is actively evolving. These systems are not implemented yet:
 
 - Inverse kinematics (IK).
 - Skin deformation.
 - Animation evaluation systems beyond the current pose blending and Solve workflows.
 - The planned Rust backend.
 
-The animation design notes and implementation scope are documented in [ANIMATE_MVP_SPEC.md](ANIMATE_MVP_SPEC.md).
+The animation design notes and implementation scope live in [ANIMATE_MVP_SPEC.md](ANIMATE_MVP_SPEC.md).
 
 ## Contributing
 
-Issues, bug reports, and thoughtful feature discussions are welcome. If you're planning a substantial change, open an issue first so the direction can be discussed before you invest time in implementation.
+Bug reports, ideas, and thoughtful feature discussions are welcome. If you're planning a substantial change, open an issue first so the direction can be discussed before you invest time in implementation.
 
 ## License
 
 Coldbrine is released under the [MIT License](LICENSE).
+
+---
+
+<p align="center">
+  <sub>Coldbrine is an independent open-source project built with Python and PySide6.</sub>
+</p>
